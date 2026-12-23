@@ -110,7 +110,7 @@ required-features = ["fs", "watch", "test-support"]
 workspace = true
 
 [target."cfg(target_os = \"windows\")".dependencies]
-ihash = "0.3.0"
+ihash = { version = "0.3.1", path = "../../../alg/hash/ihash" }
 
 [target."cfg(target_os = \"windows\")".dependencies.hio_buf]
 path = "../../core/buf"
