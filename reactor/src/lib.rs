@@ -22,9 +22,9 @@ mod iov;
 #[cfg(all(unix, feature = "net"))]
 pub mod net;
 #[cfg(all(unix, feature = "net"))]
-mod net_macro;
-#[cfg(all(unix, feature = "net"))]
 pub mod net_ext;
+#[cfg(all(unix, feature = "net"))]
+mod net_macro;
 #[cfg(all(unix, feature = "net"))]
 mod op;
 #[cfg(all(unix, feature = "net"))]

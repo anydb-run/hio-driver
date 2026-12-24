@@ -18,6 +18,7 @@ use std::{
   rc::Weak,
 };
 
+use hio_posix::net::is_dual_stack_v6;
 #[cfg(feature = "udp")]
 use hio_posix::udp::UdpAux;
 // These types are used by every socket handle in this `net` module, so the
@@ -51,20 +52,32 @@ pub struct UringUnboundSock {
   domain: Domain,
   /// Transport kind the descriptor was opened with.
   ty: SockType,
+  /// Whether this is an `AF_INET6` socket operating in dual-stack mode.
+  dual_stack_v6: bool,
 }
 
 impl UringUnboundSock {
   /// Wraps a raw descriptor before any loop adopts it.
   #[inline]
   pub fn from_raw(fd: OwnedFd, domain: Domain, ty: SockType) -> Self {
-    Self { fd, domain, ty }
+    let dual_stack_v6 = is_dual_stack_v6(fd.as_raw_fd(), domain);
+    Self {
+      fd,
+      domain,
+      ty,
+      dual_stack_v6,
+    }
   }
 
-  /// Wraps a descriptor an accept opened, before any loop owns it.
-  #[cfg(any(feature = "tcp", feature = "uds"))]
+  /// Wraps a descriptor whose dual-stack IPv6 state is already known.
   #[inline]
-  pub(crate) fn from_fd(fd: OwnedFd, domain: Domain, ty: SockType) -> Self {
-    Self { fd, domain, ty }
+  pub(crate) fn from_fd(fd: OwnedFd, domain: Domain, ty: SockType, dual_stack_v6: bool) -> Self {
+    Self {
+      fd,
+      domain,
+      ty,
+      dual_stack_v6,
+    }
   }
 
   /// Address family of this socket.
@@ -77,6 +90,12 @@ impl UringUnboundSock {
   #[inline]
   pub fn sock_type(&self) -> SockType {
     self.ty
+  }
+
+  /// Whether this socket is dual-stack IPv6 (`IPV6_V6ONLY == 0`).
+  #[inline]
+  pub fn is_dual_stack_v6(&self) -> bool {
+    self.dual_stack_v6
   }
 }
 

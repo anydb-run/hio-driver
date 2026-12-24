@@ -62,7 +62,7 @@ impl UringDriver {
 impl UdpDriver for UringDriver {
   fn udp_bind(&self, sock: &UringSock, addr: SocketAddr) -> IoResult<()> {
     let (fd, _) = self.sock_target(sock)?;
-    let sa = SockAddrBuf::from_addr(addr);
+    let sa = SockAddrBuf::from_addr_for(addr, sock.is_dual_stack_v6());
     // SAFETY: `sa` owns the address bytes and reports their exact length, and
     // `fd` is a live socket descriptor this loop owns.
     let res = unsafe { libc::bind(fd, sa.as_ptr(), sa.addr_len()) };
@@ -71,7 +71,7 @@ impl UdpDriver for UringDriver {
 
   fn udp_connect(&self, sock: &UringSock, addr: SocketAddr) -> IoResult<()> {
     let (fd, _) = self.sock_target(sock)?;
-    let sa = SockAddrBuf::from_addr(addr);
+    let sa = SockAddrBuf::from_addr_for(addr, sock.is_dual_stack_v6());
     // SAFETY: `sa` owns the address bytes and reports their exact length, and
     // `fd` is a live socket descriptor this loop owns.
     let res = unsafe { libc::connect(fd, sa.as_ptr(), sa.addr_len()) };
@@ -230,6 +230,7 @@ impl UdpDriver for UringDriver {
     addr: SocketAddr,
   ) -> impl Future<Output = BufResult<usize, B>> + use<'a, B> {
     let target = self.sock_target_slot(sock);
+    let mapped = SockAddrBuf::map_addr_for(addr, sock.is_dual_stack_v6());
     async move {
       let (fd_slot, raw_fd, fixed_idx) = match target {
         Ok(target) => target,
@@ -243,7 +244,7 @@ impl UdpDriver for UringDriver {
           raw_fd,
           fixed_idx,
           buf,
-          addr: Some(addr),
+          addr: Some(mapped),
           off: 0,
           len,
           seg: None,
@@ -404,6 +405,7 @@ impl UdpDriver for UringDriver {
     batch: B,
   ) -> impl Future<Output = BufResult<usize, B>> + use<'a, B> {
     let target = self.sock_target_rc(sock);
+    let dual_stack_v6 = sock.is_dual_stack_v6();
     async move {
       let (fd, fixed_idx) = match target {
         Ok(target) => target,
@@ -428,6 +430,7 @@ impl UdpDriver for UringDriver {
         fd.as_raw_fd(),
         &table.slice_li[..cnt],
         &table.addr_li[..cnt],
+        dual_stack_v6,
       ) {
         // SAFETY: `guard` owns the only token produced by the decomposition.
         let batch = unsafe { guard.into_batch() };
@@ -438,7 +441,7 @@ impl UdpDriver for UringDriver {
         fixed_idx,
         guard,
         pkt: table.slice_li[0],
-        addr: table.addr_li[0],
+        addr: SockAddrBuf::map_addr_for(table.addr_li[0], dual_stack_v6),
       };
       let (res, guard) = OpFuture::new(&self.inner, first).await;
       match res {
@@ -453,6 +456,7 @@ impl UdpDriver for UringDriver {
               fd.as_raw_fd(),
               &table.slice_li[1..cnt],
               &table.addr_li[1..cnt],
+              dual_stack_v6,
             ) {
               total += extra;
             }
@@ -479,6 +483,7 @@ impl UdpDriver for UringDriver {
     seg_size: u16,
   ) -> impl Future<Output = BufResult<usize, B>> + use<'a, B> {
     let target = self.sock_target_slot(sock);
+    let mapped = SockAddrBuf::map_addr_for(addr, sock.is_dual_stack_v6());
     async move {
       let (fd_slot, raw_fd, fixed_idx) = match target {
         Ok(target) => target,
@@ -499,7 +504,7 @@ impl UdpDriver for UringDriver {
             raw_fd,
             fixed_idx,
             buf,
-            addr: Some(addr),
+            addr: Some(mapped),
             off: 0,
             len,
             seg: None,
@@ -507,7 +512,7 @@ impl UdpDriver for UringDriver {
         )
         .await;
       }
-      let max_payload = max_gso_payload(addr);
+      let max_payload = max_gso_payload(mapped);
       let mut cur = buf;
       let mut off = 0usize;
       let mut total = 0usize;
@@ -526,7 +531,7 @@ impl UdpDriver for UringDriver {
           raw_fd,
           fixed_idx,
           buf: cur,
-          addr: Some(addr),
+          addr: Some(mapped),
           off,
           len: chunk,
           seg: seg_opt,
@@ -607,7 +612,7 @@ impl UdpDriver for UringDriver {
       Ok(target) => target,
       Err(err) => return Some(Err(err)),
     };
-    let sa = SockAddrBuf::from_addr(addr);
+    let sa = SockAddrBuf::from_addr_for(addr, sock.is_dual_stack_v6());
     match retry_eintr_size(|| {
       // SAFETY: `buf` owns its readable range and `sa` owns the destination
       // bytes with their exact length.
@@ -686,7 +691,7 @@ impl UdpDriver for UringDriver {
     }
     // SAFETY: the first `cnt` slots were just initialized.
     let slice_li = unsafe { init_prefix(&mut slice_buf, cnt) };
-    send_batch_raw(fd, slice_li, addr_li)
+    send_batch_raw(fd, slice_li, addr_li, sock.is_dual_stack_v6())
   }
 
   fn try_send_gso(
@@ -732,7 +737,7 @@ impl UdpDriver for UringDriver {
       Ok(_) => {}
       Err(err) => return Some(Err(err)),
     }
-    let sa = SockAddrBuf::from_addr(addr);
+    let sa = SockAddrBuf::from_addr_for(addr, sock.is_dual_stack_v6());
     let mut iov_li = [const { MaybeUninit::<libc::iovec>::uninit() }; BATCH_MAX];
     for (slot, seg) in iov_li.iter_mut().zip(seg_li).take(cnt) {
       slot.write(libc::iovec {

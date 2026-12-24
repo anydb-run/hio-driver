@@ -14,7 +14,10 @@ use hio_posix::net::enable_dgram_ecn;
 use hio_posix::udp::UdpAux;
 use hio_posix::{
   err::last_os_err,
-  net::{apply_sock_cfg, apply_sock_cfg_best_effort, opt_int, sock_domain},
+  net::{
+    apply_sock_cfg, apply_sock_cfg_best_effort, is_dual_stack_v6, opt_int, sock_cfg_dual_stack_v6,
+    sock_domain,
+  },
 };
 #[cfg(feature = "net")]
 use hio_trait::{
@@ -25,7 +28,7 @@ use libc::{AF_INET, AF_INET6, SOCK_CLOEXEC, SOCK_DGRAM, SOCK_NONBLOCK, SOCK_STRE
 
 use super::{
   pool::UringBufPoolInner,
-  sock::{FIXED_SLOT_PROMOTE, FIXED_SLOT_READY},
+  sock::{DUAL_STACK_V6_BIT, FIXED_SLOT_PROMOTE, FIXED_SLOT_READY},
   *,
 };
 use crate::{
@@ -103,7 +106,7 @@ impl UringDriver {
   #[cfg(any(feature = "tcp", feature = "udp", feature = "uds", feature = "net"))]
   pub(crate) fn promote_fixed(&self, sock: &UringSock) -> Option<u32> {
     let idx = sock.fixed_idx()?;
-    let state = sock.fixed_state.get();
+    let state = sock.fixed_progress();
     if state == FIXED_SLOT_READY {
       return Some(idx);
     }
@@ -126,12 +129,25 @@ impl UringDriver {
   }
 
   /// Registers `fd` in this loop's fixed table and slot table, then wraps it as
+  /// a handle, querying its dual-stack IPv6 mode when `domain == Domain::V6`.
+  pub(crate) fn adopt_owned(&self, fd: OwnedFd, domain: Domain, ty: SockType) -> UringSock {
+    let dual_stack_v6 = is_dual_stack_v6(fd.as_raw_fd(), domain);
+    self.adopt_owned_with(fd, domain, ty, dual_stack_v6)
+  }
+
+  /// Registers `fd` in this loop's fixed table and slot table, then wraps it as
   /// a handle.
   ///
   /// The descriptor number is captured before the value moves into the slot
   /// table, and both tables are updated under one driver borrow, so adoption
   /// allocates nothing per socket.
-  pub(crate) fn adopt_owned(&self, fd: OwnedFd, domain: Domain, ty: SockType) -> UringSock {
+  pub(crate) fn adopt_owned_with(
+    &self,
+    fd: OwnedFd,
+    domain: Domain,
+    ty: SockType,
+    dual_stack_v6: bool,
+  ) -> UringSock {
     let raw = fd.as_raw_fd();
     let (fixed_idx, fd_slot) = {
       let mut inner = self.inner.borrow_mut();
@@ -158,7 +174,7 @@ impl UringDriver {
       ty,
       #[cfg(feature = "udp")]
       gso_aux: UdpAux::new(),
-      fixed_state: Cell::new(0),
+      fixed_state: Cell::new(if dual_stack_v6 { DUAL_STACK_V6_BIT } else { 0 }),
     }
   }
 
@@ -340,12 +356,18 @@ impl NetDriver for UringDriver {
     if ty == SockType::Dgram {
       enable_dgram_ecn(fd.as_raw_fd(), domain);
     }
-    Ok(UringUnboundSock { fd, domain, ty })
+    let dual_stack_v6 = sock_cfg_dual_stack_v6(fd.as_raw_fd(), domain, cfg);
+    Ok(UringUnboundSock::from_fd(fd, domain, ty, dual_stack_v6))
   }
 
   fn sock_adopt(&self, unbound: Self::UnboundSock) -> IoResult<Self::Sock> {
-    let UringUnboundSock { fd, domain, ty } = unbound;
-    Ok(self.adopt_owned(fd, domain, ty))
+    let UringUnboundSock {
+      fd,
+      domain,
+      ty,
+      dual_stack_v6,
+    } = unbound;
+    Ok(self.adopt_owned_with(fd, domain, ty, dual_stack_v6))
   }
 
   fn buf_pool_new(&self, buf_cap: u16, buf_len: u32) -> IoResult<Self::BufPool> {

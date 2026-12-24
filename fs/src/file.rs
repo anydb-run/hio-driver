@@ -15,12 +15,12 @@ use hio_trait::{
   FsExtDriver, IoBuf, IoBufMut, IoResult, IoVecBuf, IoVecBufMut, SyncMode,
 };
 
+#[cfg(all(feature = "std", unix))]
+use crate::block::{block_size_byte_fd, discard_range_fd, logical_sector_byte_fd};
 use crate::{
   op::{PathArg, read_to_end, read_to_end_with_stat},
   opt::OpenOpt,
 };
-#[cfg(all(feature = "std", unix))]
-use crate::block::{block_size_byte_fd, discard_range_fd, logical_sector_byte_fd};
 
 /// One open file owned by a driver.
 ///

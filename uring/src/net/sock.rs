@@ -30,7 +30,13 @@ use crate::{
 pub(crate) const FIXED_SLOT_PROMOTE: u8 = 8;
 
 /// `fixed_state` of a handle whose index the kernel table names.
-pub(super) const FIXED_SLOT_READY: u8 = u8::MAX;
+pub(super) const FIXED_SLOT_READY: u8 = 0x7F;
+
+/// Mask for the promotion counter / ready state inside `fixed_state`.
+const FIXED_STATE_MASK: u8 = 0x7F;
+
+/// Bit inside `fixed_state` recording dual-stack IPv6 mode (`IPV6_V6ONLY == 0`).
+pub(super) const DUAL_STACK_V6_BIT: u8 = 0x80;
 
 /// Largest size the handle may occupy, so one stream stays under 128 bytes.
 const SOCK_BYTE_MAX: usize = 32;
@@ -82,13 +88,28 @@ impl UringSock {
   pub(crate) fn ready_fixed_idx(&self) -> Option<u32> {
     self
       .fixed_idx()
-      .filter(|_| self.fixed_state.get() == FIXED_SLOT_READY)
+      .filter(|_| self.fixed_progress() == FIXED_SLOT_READY)
   }
 
-  /// Records the promotion state of the reserved fixed slot.
+  /// Current promotion counter or [`FIXED_SLOT_READY`].
+  #[inline]
+  pub(crate) fn fixed_progress(&self) -> u8 {
+    self.fixed_state.get() & FIXED_STATE_MASK
+  }
+
+  /// Records the promotion state of the reserved fixed slot while preserving
+  /// the dual-stack IPv6 bit.
   #[inline]
   pub(crate) fn set_fixed_state(&self, state: u8) {
-    self.fixed_state.set(state);
+    self
+      .fixed_state
+      .set((self.fixed_state.get() & DUAL_STACK_V6_BIT) | (state & FIXED_STATE_MASK));
+  }
+
+  /// Whether this socket is dual-stack IPv6 (`IPV6_V6ONLY == 0`).
+  #[inline]
+  pub(crate) fn is_dual_stack_v6(&self) -> bool {
+    (self.fixed_state.get() & DUAL_STACK_V6_BIT) != 0
   }
 
   /// Borrowed descriptor, or `None` once a close took it or the loop is gone.

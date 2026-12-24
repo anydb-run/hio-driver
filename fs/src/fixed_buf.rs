@@ -38,8 +38,7 @@ const TXT_INVALID_BLOCK_SIZE: &str =
   "fixed buffer block size must be a positive multiple of alignment";
 
 /// Error text when the requested alignment is invalid.
-const TXT_INVALID_ALIGN: &str =
-  "fixed buffer alignment must be a power of two >= io_align";
+const TXT_INVALID_ALIGN: &str = "fixed buffer alignment must be a power of two >= io_align";
 
 /// Error text when a source slice exceeds the slot capacity.
 const TXT_COPY_OVERFLOW: &str = "source slice exceeds fixed buffer capacity";

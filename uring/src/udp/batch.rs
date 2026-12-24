@@ -220,6 +220,7 @@ pub(super) fn send_batch_raw(
   fd: RawFd,
   pkt_li: &[IoSliceRaw],
   addr_li: &[SocketAddr],
+  dual_stack_v6: bool,
 ) -> Option<IoResult<usize>> {
   let cnt = match batch_send_cnt(pkt_li.len(), addr_li.len(), BATCH_MAX) {
     Ok(cnt) => cnt,
@@ -233,7 +234,7 @@ pub(super) fn send_batch_raw(
   let mut iov_li = [const { MaybeUninit::<libc::iovec>::uninit() }; BATCH_MAX];
   let mut sa_li = [const { MaybeUninit::<SockAddrBuf>::uninit() }; BATCH_MAX];
   if broadcast {
-    let sa = sa_li[0].write(SockAddrBuf::from_addr(addr_li[0]));
+    let sa = sa_li[0].write(SockAddrBuf::from_addr_for(addr_li[0], dual_stack_v6));
     for ((hdr, iov), pkt) in hdr_li
       .iter_mut()
       .zip(iov_li.iter_mut())
@@ -250,7 +251,7 @@ pub(super) fn send_batch_raw(
       .zip(addr_li.iter().copied())
       .take(cnt)
     {
-      let sa = sa_slot.write(SockAddrBuf::from_addr(addr));
+      let sa = sa_slot.write(SockAddrBuf::from_addr_for(addr, dual_stack_v6));
       fill_send_mmsg(hdr, iov, pkt, Some(sa));
     }
   }

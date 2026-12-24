@@ -100,10 +100,14 @@ struct AcceptOp {
   fd: SharedFd,
   /// Fixed-table index of the listener, when it owns one.
   fixed_idx: Option<u32>,
+  /// Address family of the listening socket.
+  domain: Domain,
+  /// Whether the listening socket is dual-stack IPv6.
+  dual_stack_v6: bool,
 }
 
 impl UringOp for AcceptOp {
-  type Raw = (BoxRawGuard<AcceptBuf>, SharedFd);
+  type Raw = (BoxRawGuard<AcceptBuf>, SharedFd, Domain, bool);
   type Output = IoResult<(UringUnboundSock, SocketAddr)>;
 
   #[inline]
@@ -129,11 +133,11 @@ impl UringOp for AcceptOp {
       key.encode(),
     )
     .with_maybe_fixed(self.fixed_idx);
-    (sqe, (buf, self.fd))
+    (sqe, (buf, self.fd, self.domain, self.dual_stack_v6))
   }
 
   unsafe fn complete(raw: Self::Raw, res: i32, _cqe_flag: u32) -> Self::Output {
-    let (guard, listener) = raw;
+    let (guard, listener, domain, dual_stack_v6) = raw;
     // The completion proves the kernel finished with the listener descriptor.
     drop(listener);
     if res < 0 {
@@ -148,7 +152,7 @@ impl UringOp for AcceptOp {
     // The descriptor closes through `fd` when the address cannot be decoded.
     let peer = addr.to_addr()?;
     Ok((
-      UringUnboundSock::from_fd(fd, Domain::from_addr(peer), SockType::Stream),
+      UringUnboundSock::from_fd(fd, domain, SockType::Stream, dual_stack_v6),
       peer,
     ))
   }
@@ -276,7 +280,7 @@ type RecvVecOp<B> = SocketReadVecOp<B>;
 impl TcpDriver for UringDriver {
   fn tcp_bind(&self, sock: &UringSock, addr: SocketAddr) -> IoResult<()> {
     let (fd, _) = self.sock_target(sock)?;
-    let sa = SockAddrBuf::from_addr(addr);
+    let sa = SockAddrBuf::from_addr_for(addr, sock.is_dual_stack_v6());
     // SAFETY: `sa` owns the address bytes and reports their exact length, and
     // `fd` is a live socket descriptor this loop owns.
     let res = unsafe { libc::bind(fd, sa.as_ptr(), sa.addr_len()) };
@@ -307,6 +311,8 @@ impl TcpDriver for UringDriver {
     listener: &'a UringSock,
   ) -> impl Future<Output = IoResult<(UringUnboundSock, SocketAddr)>> + use<'a> {
     let target = self.sock_target_rc(listener);
+    let domain = listener.domain();
+    let dual_stack_v6 = listener.is_dual_stack_v6();
     async move {
       let (fd, fixed_idx) = target?;
       let wait = MultiAcceptWait::new(
@@ -322,12 +328,21 @@ impl TcpDriver for UringDriver {
           // The multishot entry supplies no peer buffer, so the accepted
           // descriptor reports its peer directly.
           let peer = sock_name(conn.as_raw_fd(), getpeername)?;
-          let unbound = UringUnboundSock::from_fd(conn, Domain::from_addr(peer), SockType::Stream);
+          let unbound = UringUnboundSock::from_fd(conn, domain, SockType::Stream, dual_stack_v6);
           Ok((unbound, peer))
         }
         // A kernel without multishot accept keeps the single-shot path.
         MultiAcceptOutcome::Unsupported => {
-          OpFuture::new(&self.inner, AcceptOp { fd, fixed_idx }).await
+          OpFuture::new(
+            &self.inner,
+            AcceptOp {
+              fd,
+              fixed_idx,
+              domain,
+              dual_stack_v6,
+            },
+          )
+          .await
         }
         MultiAcceptOutcome::Closed => Err(IoError::closed()),
       }
@@ -340,6 +355,7 @@ impl TcpDriver for UringDriver {
     addr: SocketAddr,
   ) -> impl Future<Output = IoResult<()>> + use<'a> {
     let target = self.sock_target_slot(sock);
+    let dual_stack_v6 = sock.is_dual_stack_v6();
     async move {
       let (fd_slot, raw_fd, fixed_idx) = target?;
       OpFuture::new(
@@ -348,7 +364,7 @@ impl TcpDriver for UringDriver {
           fd_slot,
           raw_fd,
           fixed_idx,
-          addr: SockAddrBuf::from_addr(addr),
+          addr: SockAddrBuf::from_addr_for(addr, dual_stack_v6),
         },
       )
       .await
@@ -362,6 +378,7 @@ impl TcpDriver for UringDriver {
     buf: B,
   ) -> impl Future<Output = BufResult<usize, B>> + use<'a, B> {
     let target = self.sock_target_slot(sock);
+    let dual_stack_v6 = sock.is_dual_stack_v6();
     async move {
       let (fd_slot, raw_fd, fixed_idx) = match target {
         Ok(target) => target,
@@ -371,7 +388,7 @@ impl TcpDriver for UringDriver {
         fd_slot,
         raw_fd,
         fixed_idx,
-        addr: SockAddrBuf::from_addr(addr),
+        addr: SockAddrBuf::from_addr_for(addr, dual_stack_v6),
       };
       if buf.buf_len() == 0 {
         return match OpFuture::new(&self.inner, connect).await {

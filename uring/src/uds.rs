@@ -81,7 +81,12 @@ impl UringOp for UdsAcceptOp {
     // SAFETY: the completion reports a descriptor this accept just opened, and
     // no other owner exists for it.
     let fd = unsafe { OwnedFd::from_raw_fd(res) };
-    Ok(UringUnboundSock::from_fd(fd, Domain::V4, SockType::Stream))
+    Ok(UringUnboundSock::from_fd(
+      fd,
+      Domain::V4,
+      SockType::Stream,
+      false,
+    ))
   }
 
   #[inline]
@@ -189,6 +194,7 @@ impl UdsDriver for UringDriver {
           conn,
           Domain::V4,
           SockType::Stream,
+          false,
         )),
         // A kernel without multishot accept keeps the single-shot path.
         MultiAcceptOutcome::Unsupported => {

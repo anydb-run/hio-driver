@@ -16,7 +16,7 @@ pub mod support;
 use std::{
   future::Future,
   io,
-  net::{SocketAddr, TcpListener, TcpStream},
+  net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream},
   pin::pin,
   slice::from_ref,
   task::{Context, Waker},
@@ -30,6 +30,7 @@ use support::{
   fd::{fd_lock, open_fd_cnt},
   new_driver,
   socket::get_opt_int,
+  try_driver,
 };
 
 /// Opens one IPv4 stream socket adopted by `driver`.
@@ -526,4 +527,178 @@ fn tcp_connect_refused_and_foreign_connect_with_restores_buf() {
 
   block_on(&driver, driver.sock_close(sock)).expect("client close failed");
   drop(other);
+}
+
+fn listen_v6_mode(driver: &LinuxDriver, v6_only: bool) -> Option<(LinuxSock, SocketAddr)> {
+  let cfg = SockCfg::new()
+    .with_v6_only(Some(v6_only))
+    .with_reuse_addr(true);
+  let sock = match driver.sock_open(Domain::V6, SockType::Stream, &cfg) {
+    Ok(unbound) => driver.sock_adopt(unbound).expect("v6 adopt failed"),
+    Err(err) if err.raw_os_error() == Some(libc::EAFNOSUPPORT) => {
+      eprintln!("skipping IPv6 case: {err}");
+      return None;
+    }
+    Err(err) => panic!("v6 socket open failed: {err}"),
+  };
+  let addr: SocketAddr = "[::]:0".parse().expect("bad v6 bind address");
+  match driver.tcp_bind(&sock, addr) {
+    Ok(()) => {}
+    Err(err)
+      if matches!(
+        err.raw_os_error(),
+        Some(libc::EADDRNOTAVAIL | libc::EAFNOSUPPORT | libc::ENETUNREACH)
+      ) =>
+    {
+      eprintln!("skipping IPv6 case: {err}");
+      let _ = block_on(driver, driver.sock_close(sock));
+      return None;
+    }
+    Err(err) => panic!("v6 bind failed: {err}"),
+  }
+  driver.tcp_listen(&sock, 16).expect("v6 listen failed");
+  let local = driver.tcp_local_addr(&sock).expect("v6 local failed");
+  Some((sock, local))
+}
+
+fn verify_tcp_dual_stack_on(driver: &LinuxDriver) {
+  let Some((listener, local)) = listen_v6_mode(driver, false) else {
+    return;
+  };
+  let port = local.port();
+  assert_ne!(port, 0);
+
+  // 1. IPv4 client connects to dual-stack [::]:port; accept & peer_addr must normalize to V4.
+  let c4 = connect_client(driver, SocketAddr::from((Ipv4Addr::LOCALHOST, port)));
+  let c4_local = driver.tcp_local_addr(&c4).expect("c4 local failed");
+  let (s4, peer4) = accept_one(driver, &listener);
+  assert!(
+    peer4.is_ipv4(),
+    "dual-stack accept must normalize mapped IPv4 peer"
+  );
+  assert_eq!(peer4, c4_local);
+  assert_eq!(
+    driver.tcp_peer_addr(&s4).expect("s4 peer_addr failed"),
+    c4_local
+  );
+
+  let (res, _) = block_on(driver, driver.tcp_send(&c4, b"v4->6".to_vec()));
+  assert_eq!(res.expect("v4->6 send failed"), 5);
+  let (res, buf) = block_on(driver, driver.tcp_recv(&s4, vec![0u8; 8]));
+  assert_eq!(&buf[..res.expect("s4 recv failed")], b"v4->6");
+  let (res, _) = block_on(driver, driver.tcp_send(&s4, b"6->v4".to_vec()));
+  assert_eq!(res.expect("6->v4 send failed"), 5);
+  let (res, buf) = block_on(driver, driver.tcp_recv(&c4, vec![0u8; 8]));
+  assert_eq!(&buf[..res.expect("c4 recv failed")], b"6->v4");
+
+  // 2. IPv6 client connects to the same dual-stack [::]:port listener.
+  let v6_cfg = SockCfg::new().with_v6_only(Some(true));
+  let c6 = driver
+    .sock_adopt(
+      driver
+        .sock_open(Domain::V6, SockType::Stream, &v6_cfg)
+        .expect("v6 client open"),
+    )
+    .expect("v6 client adopt");
+  let v6_dest: SocketAddr = format!("[::1]:{port}").parse().expect("bad v6 dest");
+  match block_on(driver, driver.tcp_connect(&c6, v6_dest)) {
+    Ok(()) => {
+      let c6_local = driver.tcp_local_addr(&c6).expect("c6 local failed");
+      let (s6, peer6) = accept_one(driver, &listener);
+      assert!(peer6.is_ipv6());
+      assert_eq!(peer6, c6_local);
+      let (res, _) = block_on(driver, driver.tcp_send(&c6, b"v6ok".to_vec()));
+      assert_eq!(res.expect("v6 send failed"), 4);
+      let (res, buf) = block_on(driver, driver.tcp_recv(&s6, vec![0u8; 8]));
+      assert_eq!(&buf[..res.expect("s6 recv failed")], b"v6ok");
+      block_on(driver, driver.sock_close(s6)).expect("s6 close failed");
+    }
+    Err(err)
+      if matches!(
+        err.raw_os_error(),
+        Some(libc::EADDRNOTAVAIL | libc::EAFNOSUPPORT | libc::ENETUNREACH)
+      ) =>
+    {
+      eprintln!("skipping IPv6 loopback connect case: {err}");
+    }
+    Err(err) => panic!("v6 connect failed: {err}"),
+  }
+
+  // 3. Dual-stack AF_INET6 client connects to an IPv4 listener via SocketAddr::V4.
+  let (l4, l4_addr) = listen_v4(driver);
+  let dual_cli_cfg = SockCfg::new().with_v6_only(Some(false));
+  let dual_cli = driver
+    .sock_adopt(
+      driver
+        .sock_open(Domain::V6, SockType::Stream, &dual_cli_cfg)
+        .expect("dual client open"),
+    )
+    .expect("dual client adopt");
+  block_on(driver, driver.tcp_connect(&dual_cli, l4_addr))
+    .expect("dual client connect to V4 failed");
+  let (s_l4, peer_l4) = accept_one(driver, &l4);
+  assert!(peer_l4.is_ipv4());
+  assert_eq!(
+    driver
+      .tcp_peer_addr(&dual_cli)
+      .expect("dual_cli peer failed"),
+    l4_addr
+  );
+  let (res, _) = block_on(driver, driver.tcp_send(&dual_cli, b"d4".to_vec()));
+  assert_eq!(res.expect("dual_cli send"), 2);
+  let (res, buf) = block_on(driver, driver.tcp_recv(&s_l4, vec![0u8; 8]));
+  assert_eq!(&buf[..res.expect("s_l4 recv")], b"d4");
+
+  // 4. v6_only = Some(true) strictly isolates IPv4 connections.
+  let Some((v6_only_listener, v6_only_addr)) = listen_v6_mode(driver, true) else {
+    block_on(driver, driver.sock_close(dual_cli)).expect("dual_cli close");
+    block_on(driver, driver.sock_close(s_l4)).expect("s_l4 close");
+    block_on(driver, driver.sock_close(l4)).expect("l4 close");
+    block_on(driver, driver.sock_close(c6)).expect("c6 close");
+    block_on(driver, driver.sock_close(c4)).expect("c4 close");
+    block_on(driver, driver.sock_close(s4)).expect("s4 close");
+    block_on(driver, driver.sock_close(listener)).expect("listener close");
+    return;
+  };
+  let rejected_c4 = open_client(driver);
+  let v4_target = SocketAddr::from((Ipv4Addr::LOCALHOST, v6_only_addr.port()));
+  assert!(
+    block_on(driver, driver.tcp_connect(&rejected_c4, v4_target)).is_err(),
+    "IPv4 client must not connect to v6_only=true listener"
+  );
+  let rejected_c6 = driver
+    .sock_adopt(
+      driver
+        .sock_open(Domain::V6, SockType::Stream, &v6_cfg)
+        .expect("v6_only client open"),
+    )
+    .expect("v6_only client adopt");
+  assert!(
+    block_on(driver, driver.tcp_connect(&rejected_c6, l4_addr)).is_err(),
+    "v6_only=true client must reject IPv4 destination"
+  );
+
+  block_on(driver, driver.sock_close(rejected_c6)).expect("rejected_c6 close");
+  block_on(driver, driver.sock_close(rejected_c4)).expect("rejected_c4 close");
+  block_on(driver, driver.sock_close(v6_only_listener)).expect("v6_only_listener close");
+  block_on(driver, driver.sock_close(dual_cli)).expect("dual_cli close");
+  block_on(driver, driver.sock_close(s_l4)).expect("s_l4 close");
+  block_on(driver, driver.sock_close(l4)).expect("l4 close");
+  block_on(driver, driver.sock_close(c6)).expect("c6 close");
+  block_on(driver, driver.sock_close(c4)).expect("c4 close");
+  block_on(driver, driver.sock_close(s4)).expect("s4 close");
+  block_on(driver, driver.sock_close(listener)).expect("listener close");
+}
+
+#[test]
+fn tcp_dual_stack_v6_mapping_and_v6_only_isolation() {
+  let _lock = fd_lock();
+  #[cfg(feature = "uring")]
+  if let Some(driver) = try_driver(LinuxBackend::IoUring) {
+    verify_tcp_dual_stack_on(&driver);
+  }
+  #[cfg(feature = "poll")]
+  if let Some(driver) = try_driver(LinuxBackend::Epoll) {
+    verify_tcp_dual_stack_on(&driver);
+  }
 }

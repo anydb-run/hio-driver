@@ -16,8 +16,8 @@ use hio_fs::{FixedBufPool, OpenOpt};
 use hio_mock::MockDriver;
 use hio_trait::{
   Advise, BufResult, Cap, DirEntry, DriverCfg, ErrorKind, FileStat, FsDriver, FsExtDriver, IoBuf,
-  IoBufMut, IoDriver, IoError, IoResult, IoSliceRaw, IoVecBuf, IoVecBufMut, OpenOpt as DriverOpenOpt,
-  PathOwned, PathView, SyncMode,
+  IoBufMut, IoDriver, IoError, IoResult, IoSliceRaw, IoVecBuf, IoVecBufMut,
+  OpenOpt as DriverOpenOpt, PathOwned, PathView, SyncMode,
 };
 
 struct RegMockDriver {
@@ -195,7 +195,9 @@ impl FsExtDriver for RegMockDriver {
 
   unsafe fn register_buf_li(&self, buf_li: &[IoSliceRaw]) -> IoResult<()> {
     let min_align = block_io_align();
-    let all_ok = buf_li.iter().all(|s| s.ptr.addr().is_multiple_of(min_align));
+    let all_ok = buf_li
+      .iter()
+      .all(|s| s.ptr.addr().is_multiple_of(min_align));
     self.reg_align_ok.set(all_ok);
     Ok(())
   }
@@ -321,12 +323,12 @@ mod os_driver;
 
 #[cfg(all(not(miri), any(target_os = "macos", target_os = "linux")))]
 mod os_block_tests {
-  use super::*;
-
-  #[cfg(target_os = "macos")]
-  use hio_mac::MacDriver as TestDriver;
   #[cfg(target_os = "linux")]
   use hio_linux::LinuxDriver as TestDriver;
+  #[cfg(target_os = "macos")]
+  use hio_mac::MacDriver as TestDriver;
+
+  use super::*;
 
   fn temp_file(tag: &str) -> PathBuf {
     let nanos = SystemTime::now()

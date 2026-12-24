@@ -282,6 +282,8 @@ struct UdpSendVecOp<B: IoVecBuf> {
   buf: B,
   /// Destination address.
   addr: SocketAddr,
+  /// Whether the socket is dual-stack IPv6.
+  dual_stack_v6: bool,
   /// Whether the destination must travel in the header.
   use_name: bool,
 }
@@ -314,6 +316,7 @@ impl<B: IoVecBuf> UringOp for UdpSendVecOp<B> {
       fixed_idx,
       buf,
       addr,
+      dual_stack_v6,
       use_name,
     } = self;
     let fd = SharedFd::retain(driver, inner, fd_slot, raw_fd);
@@ -339,7 +342,7 @@ impl<B: IoVecBuf> UringOp for UdpSendVecOp<B> {
     };
     // SAFETY: `base` addresses the live pooled slot for the whole request.
     unsafe {
-      (*base).addr = SockAddrBuf::from_addr(addr);
+      (*base).addr = SockAddrBuf::from_addr_for(addr, dual_stack_v6);
       let msg = &raw mut (*base).msg;
       if use_name {
         (*msg).msg_name = (*base).addr.as_ptr().cast_mut().cast();
@@ -532,6 +535,7 @@ impl NetExtDriver for UringDriver {
     addr: SocketAddr,
   ) -> impl Future<Output = BufResult<usize, B>> + use<'a, B> {
     let target = self.sock_target_slot(sock);
+    let dual_stack_v6 = sock.is_dual_stack_v6();
     async move {
       let (fd_slot, raw_fd, fixed_idx) = match target {
         Ok(target) => target,
@@ -555,6 +559,7 @@ impl NetExtDriver for UringDriver {
           fixed_idx,
           buf,
           addr,
+          dual_stack_v6,
           use_name,
         },
       )

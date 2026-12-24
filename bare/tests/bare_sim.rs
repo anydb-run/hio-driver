@@ -15,15 +15,15 @@
   clippy::disallowed_types,
   reason = "host simulator test harness protects shared ring/hook state with Mutex"
 )]
+#[cfg(feature = "fs")]
+use core::mem::{align_of, size_of};
+use core::time::Duration;
 #[cfg(any(feature = "fs", feature = "net", feature = "watch"))]
 use core::{
   future::Future,
   pin::{Pin, pin},
   task::{Context, Poll, Waker},
 };
-use core::time::Duration;
-#[cfg(feature = "fs")]
-use core::mem::{align_of, size_of};
 #[cfg(feature = "fs")]
 use std::{
   ptr::{copy_nonoverlapping, with_exposed_provenance, with_exposed_provenance_mut},
@@ -36,11 +36,11 @@ use std::{
   time::Instant,
 };
 
+#[cfg(any(feature = "fs", feature = "net", feature = "watch"))]
+use hio_bare::BareSubmitItem;
 #[cfg(feature = "watch")]
 use hio_bare::op;
 use hio_bare::{BareDoneItem, BareDriver, BareNullHook, BarePlatHook, BarePlatform, BareWake};
-#[cfg(any(feature = "fs", feature = "net", feature = "watch"))]
-use hio_bare::BareSubmitItem;
 use hio_trait::{Clock, CoreId, DriverCfg, IoDriver, Platform, ReactorKind, RemoteWake, Topology};
 #[cfg(feature = "watch")]
 use hio_trait::{DirEventKind, PathOwned, ProcExitStatus, RawPollKind, WatchDriver, WatchFilter};

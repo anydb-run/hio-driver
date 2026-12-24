@@ -18,13 +18,13 @@ use std::{
 use hio_buf::io_align;
 #[cfg(unix)]
 use hio_trait::{ErrorKind, IoError, IoResult};
-#[cfg(unix)]
-use libc::{fstat, stat};
 #[cfg(all(unix, target_os = "linux"))]
 use libc::{
-  ENOSYS, EOPNOTSUPP, ENOTTY, FALLOC_FL_KEEP_SIZE, FALLOC_FL_PUNCH_HOLE, Ioctl, S_IFBLK, S_IFMT,
+  ENOSYS, ENOTTY, EOPNOTSUPP, FALLOC_FL_KEEP_SIZE, FALLOC_FL_PUNCH_HOLE, Ioctl, S_IFBLK, S_IFMT,
   S_IFREG, c_int, fallocate, ioctl, off_t,
 };
+#[cfg(unix)]
+use libc::{fstat, stat};
 
 /// Queries the byte capacity of an open descriptor (`BLKGETSIZE64` on Linux
 /// block devices, `fstat.st_size` on regular files).

@@ -24,13 +24,14 @@ use std::{
 use hio_linux::{LinuxBackend, LinuxDriver, LinuxSock};
 use hio_trait::{
   Domain, DriverCfg, ErrorKind, IoBuf, IoBufMut, IoDriver, IoSliceMutRaw, IoSliceRaw, NetDriver,
-  SetLen, SockCfg, SockType, UdpBatch, UdpBatchMut, UdpDriver, UdpPktMeta,
+  NetExtDriver, SetLen, SockCfg, SockType, UdpBatch, UdpBatchMut, UdpDriver, UdpPktMeta,
 };
 use support::{
   OP_TIMEOUT, WAIT_SLICE, block_on, check_cancel,
   fd::{fd_lock, open_fd_cnt},
   new_driver,
   socket::get_opt_int,
+  try_driver,
 };
 
 /// Metadata value used to fill unused batch slots.
@@ -1037,4 +1038,271 @@ fn udp_batch_empty_slot_is_rejected_without_consuming() {
 
   block_on(&driver, driver.sock_close(client)).expect("client close failed");
   block_on(&driver, driver.sock_close(server)).expect("server close failed");
+}
+
+fn bound_v6_mode(
+  driver: &LinuxDriver,
+  v6_only: bool,
+  bind_str: &str,
+) -> Option<(LinuxSock, SocketAddr)> {
+  let cfg = SockCfg::new()
+    .with_v6_only(Some(v6_only))
+    .with_dont_frag(true)
+    .with_reuse_addr_port();
+  let sock = match driver.sock_open(Domain::V6, SockType::Dgram, &cfg) {
+    Ok(unbound) => driver.sock_adopt(unbound).expect("v6 adopt failed"),
+    Err(err) if err.raw_os_error() == Some(libc::EAFNOSUPPORT) => {
+      eprintln!("skipping IPv6 case: {err}");
+      return None;
+    }
+    Err(err) => panic!("v6 socket open failed: {err}"),
+  };
+  let addr: SocketAddr = bind_str.parse().expect("bad v6 bind address");
+  match driver.udp_bind(&sock, addr) {
+    Ok(()) => {}
+    Err(err)
+      if matches!(
+        err.raw_os_error(),
+        Some(libc::EADDRNOTAVAIL | libc::EAFNOSUPPORT | libc::ENETUNREACH)
+      ) =>
+    {
+      eprintln!("skipping IPv6 case: {err}");
+      let _ = block_on(driver, driver.sock_close(sock));
+      return None;
+    }
+    Err(err) => panic!("v6 bind failed: {err}"),
+  }
+  let local = driver.udp_local_addr(&sock).expect("v6 local failed");
+  Some((sock, local))
+}
+
+fn verify_udp_dual_stack_on(driver: &LinuxDriver) {
+  let Some((server, server_addr)) = bound_v6_mode(driver, false, "[::]:0") else {
+    return;
+  };
+  assert!(driver.dont_frag_ok(&server), "dual-stack dont_frag missing");
+  let port = server_addr.port();
+  assert_ne!(port, 0);
+
+  let (c4, c4_addr) = bound_v4(driver);
+  let Some((c6, c6_addr)) = bound_v6_mode(driver, true, "[::1]:0") else {
+    block_on(driver, driver.sock_close(c4)).expect("v4 close failed");
+    block_on(driver, driver.sock_close(server)).expect("server close failed");
+    return;
+  };
+
+  let v4_dest = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
+  let v6_dest: SocketAddr = format!("[::1]:{port}").parse().expect("bad v6 dest");
+
+  // 1. IPv4 -> dual-stack [::]:port via udp_recv_from must normalize peer to SocketAddr::V4.
+  let (res, _) = block_on(
+    driver,
+    driver.udp_send_to(&c4, b"ping-v4".to_vec(), v4_dest),
+  );
+  assert_eq!(res.expect("v4 send failed"), 7);
+  let (res, buf) = block_on(driver, driver.udp_recv_from(&server, vec![0u8; 32]));
+  let (n, peer) = res.expect("dual-stack recv_from failed");
+  assert_eq!(&buf[..n], b"ping-v4");
+  assert_eq!(peer, c4_addr);
+  assert!(peer.is_ipv4(), "mapped v4 peer must normalize to V4");
+
+  // 2. Dual-stack server replies directly to SocketAddr::V4 via udp_send_to + udp_send_vec_to.
+  let (res, _) = block_on(
+    driver,
+    driver.udp_send_to(&server, b"pong-v4".to_vec(), peer),
+  );
+  assert_eq!(res.expect("dual-stack send_to v4 failed"), 7);
+  let (res, buf) = block_on(driver, driver.udp_recv_from(&c4, vec![0u8; 32]));
+  let (n, back_peer) = res.expect("v4 client recv failed");
+  assert_eq!(&buf[..n], b"pong-v4");
+  assert_eq!(back_peer, v4_dest);
+
+  let segs: [&[u8]; 2] = [b"vec-", b"v4"];
+  let (res, _) = block_on(driver, driver.udp_send_vec_to(&server, segs, peer));
+  assert_eq!(res.expect("dual-stack send_vec_to v4 failed"), 6);
+  let dst = [vec![0u8; 16]];
+  let (res, dst) = block_on(driver, driver.udp_recv_vec_from(&c4, dst));
+  let (n, _) = res.expect("v4 recv_vec_from failed");
+  assert_eq!(&dst[0][..n], b"vec-v4");
+
+  // 3. IPv6 -> dual-stack [::]:port via udp_recv_meta_from and batch echo back.
+  let (res, _) = block_on(
+    driver,
+    driver.udp_send_to(&c6, b"ping-v6".to_vec(), v6_dest),
+  );
+  assert_eq!(res.expect("v6 send failed"), 7);
+  let (res, buf) = block_on(driver, driver.udp_recv_meta_from(&server, vec![0u8; 32]));
+  let meta = res.expect("dual-stack recv_meta_from failed");
+  assert_eq!(&buf[..meta.len], b"ping-v6");
+  assert_eq!(meta.addr, c6_addr);
+  assert!(meta.addr.is_ipv6());
+
+  // 4. Batch send from dual-stack [::]:port to mixed [V4, V6] peers in one call.
+  let batch = TestBatch {
+    pkt_li: vec![b"mix-v4".to_vec(), b"mix-v6".to_vec()],
+    addr_li: vec![c4_addr, c6_addr],
+  };
+  let (res, _) = block_on(driver, driver.udp_send_batch(&server, batch));
+  assert_eq!(res.expect("mixed batch send failed"), 2);
+  let (res, b4) = block_on(driver, driver.udp_recv_from(&c4, vec![0u8; 16]));
+  assert_eq!(&b4[..res.expect("c4 mixed recv").0], b"mix-v4");
+  let (res, b6) = block_on(driver, driver.udp_recv_from(&c6, vec![0u8; 16]));
+  assert_eq!(&b6[..res.expect("c6 mixed recv").0], b"mix-v6");
+
+  // 5. Dual-stack udp_recv_vec_from normalizes IPv4 peer to SocketAddr::V4.
+  let (res, _) = block_on(driver, driver.udp_send_to(&c4, b"rv4".to_vec(), v4_dest));
+  assert_eq!(res.expect("v4 send for vec"), 3);
+  let rdst = [vec![0u8; 16]];
+  let (res, rdst) = block_on(driver, driver.udp_recv_vec_from(&server, rdst));
+  let (n, vec_peer) = res.expect("dual-stack recv_vec_from failed");
+  assert_eq!(&rdst[0][..n], b"rv4");
+  assert_eq!(vec_peer, c4_addr);
+
+  // 5b. Dual-stack udp_recv_batch + try_send_to normalize IPv4 peer to SocketAddr::V4.
+  assert_eq!(
+    driver
+      .try_send_to(&c4, b"batch4", v4_dest)
+      .transpose()
+      .expect("try_send_to v4 failed"),
+    Some(6)
+  );
+  let rbatch = TestBatchMut {
+    slot_li: vec![vec![0u8; 16]],
+    meta_li: Vec::new(),
+  };
+  let (res, rbatch) = block_on(driver, driver.udp_recv_batch(&server, rbatch));
+  assert_eq!(res.expect("dual-stack udp_recv_batch failed"), 1);
+  assert_eq!(&rbatch.slot_li[0][..rbatch.meta_li[0].len], b"batch4");
+  assert_eq!(rbatch.meta_li[0].addr, c4_addr);
+  assert_eq!(
+    driver
+      .try_send_to(&server, b"try4", c4_addr)
+      .transpose()
+      .expect("dual-stack try_send_to v4 failed"),
+    Some(4)
+  );
+  let (res, got_try) = block_on(driver, driver.udp_recv_from(&c4, vec![0u8; 16]));
+  assert_eq!(&got_try[..res.expect("c4 recv try4").0], b"try4");
+
+  // 6. Dual-stack udp_connect to SocketAddr::V4 works and preserves canonical peer.
+  let Some((dual_cli, _)) = bound_v6_mode(driver, false, "[::]:0") else {
+    block_on(driver, driver.sock_close(c4)).expect("v4 close failed");
+    block_on(driver, driver.sock_close(c6)).expect("v6 close failed");
+    block_on(driver, driver.sock_close(server)).expect("server close failed");
+    return;
+  };
+  driver
+    .udp_connect(&dual_cli, c4_addr)
+    .expect("dual-stack udp_connect to V4 failed");
+  let (res, _) = block_on(
+    driver,
+    driver.udp_send_connected(&dual_cli, b"conn4".to_vec()),
+  );
+  assert_eq!(res.expect("dual-stack connected send failed"), 5);
+  let (res, got) = block_on(driver, driver.udp_recv_from(&c4, vec![0u8; 16]));
+  let (n, _) = res.expect("c4 recv from connected dual-stack failed");
+  assert_eq!(&got[..n], b"conn4");
+
+  // 7. v6_only = Some(true) strictly isolates IPv4 destinations.
+  assert!(
+    driver.udp_connect(&c6, c4_addr).is_err(),
+    "v6_only=true socket must reject IPv4 connect"
+  );
+  let (res, _) = block_on(driver, driver.udp_send_to(&c6, b"no".to_vec(), c4_addr));
+  assert!(res.is_err(), "v6_only=true socket must reject IPv4 send_to");
+  // Sending from IPv4 to a v6_only=true listener port must not arrive on c6.
+  let c6_v4_target = SocketAddr::from((Ipv4Addr::LOCALHOST, c6_addr.port()));
+  let _ = block_on(
+    driver,
+    driver.udp_send_to(&c4, b"drop".to_vec(), c6_v4_target),
+  );
+  let mut scratch = [0u8; 16];
+  assert!(
+    driver.try_recv_from(&c6, &mut scratch).is_none(),
+    "v6_only=true socket must not receive IPv4 traffic"
+  );
+
+  block_on(driver, driver.sock_close(dual_cli)).expect("dual_cli close failed");
+  block_on(driver, driver.sock_close(c4)).expect("v4 close failed");
+  block_on(driver, driver.sock_close(c6)).expect("v6 close failed");
+  block_on(driver, driver.sock_close(server)).expect("server close failed");
+}
+
+#[test]
+fn udp_dual_stack_v6_mapping_and_v6_only_isolation() {
+  let _lock = fd_lock();
+  #[cfg(feature = "uring")]
+  if let Some(driver) = try_driver(LinuxBackend::IoUring) {
+    verify_udp_dual_stack_on(&driver);
+  }
+  #[cfg(feature = "poll")]
+  if let Some(driver) = try_driver(LinuxBackend::Epoll) {
+    verify_udp_dual_stack_on(&driver);
+  }
+}
+
+#[test]
+fn udp_multi_source_explicit_ip_bind_with_reuseport_freebind_dont_frag() {
+  let _lock = fd_lock();
+  let driver = new_driver(DriverCfg::new());
+  let cfg_v4 = SockCfg::new()
+    .with_reuse_addr_port()
+    .with_freebind(true)
+    .with_dont_frag(true);
+  let s1 = driver
+    .sock_adopt(
+      driver
+        .sock_open(Domain::V4, SockType::Dgram, &cfg_v4)
+        .expect("s1 open failed"),
+    )
+    .expect("s1 adopt failed");
+  let a1: SocketAddr = "127.0.0.1:0".parse().expect("bad addr");
+  driver.udp_bind(&s1, a1).expect("s1 bind failed");
+  let bound1 = driver.udp_local_addr(&s1).expect("s1 local failed");
+  assert!(driver.dont_frag_ok(&s1));
+  assert_eq!(
+    get_opt_int(s1.raw_fd(), libc::SOL_SOCKET, libc::SO_REUSEPORT),
+    1
+  );
+  assert_eq!(
+    get_opt_int(s1.raw_fd(), libc::IPPROTO_IP, libc::IP_FREEBIND),
+    1
+  );
+
+  // Second socket explicitly bound to the same local IP and port via SO_REUSEPORT.
+  let s2 = driver
+    .sock_adopt(
+      driver
+        .sock_open(Domain::V4, SockType::Dgram, &cfg_v4)
+        .expect("s2 open failed"),
+    )
+    .expect("s2 adopt failed");
+  driver
+    .udp_bind(&s2, bound1)
+    .expect("s2 reuseport bind failed");
+  assert_eq!(driver.udp_local_addr(&s2).expect("s2 local failed"), bound1);
+  assert!(driver.dont_frag_ok(&s2));
+
+  // Non-local IP bind works when IP_FREEBIND is enabled.
+  let s3 = driver
+    .sock_adopt(
+      driver
+        .sock_open(Domain::V4, SockType::Dgram, &cfg_v4)
+        .expect("s3 open failed"),
+    )
+    .expect("s3 adopt failed");
+  let nonlocal: SocketAddr = format!("192.0.2.1:{}", bound1.port())
+    .parse()
+    .expect("bad nonlocal addr");
+  match driver.udp_bind(&s3, nonlocal) {
+    Ok(()) => assert_eq!(driver.udp_local_addr(&s3).expect("s3 local"), nonlocal),
+    Err(err) if matches!(err.raw_os_error(), Some(libc::EPERM | libc::EACCES)) => {
+      eprintln!("skipping freebind non-local check: {err}");
+    }
+    Err(err) => panic!("freebind bind failed unexpectedly: {err}"),
+  }
+
+  block_on(&driver, driver.sock_close(s1)).expect("s1 close failed");
+  block_on(&driver, driver.sock_close(s2)).expect("s2 close failed");
+  block_on(&driver, driver.sock_close(s3)).expect("s3 close failed");
 }

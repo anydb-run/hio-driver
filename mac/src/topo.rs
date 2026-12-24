@@ -20,9 +20,9 @@ use std::{
 use hio_trait::{
   Clock, CoreKind, CpuInfo, IoError, IoResult, NumaId, ProfileEnv, ProfilePreset, Topology,
 };
+use libc::{CLOCK_UPTIME_RAW, clockid_t, sysctlbyname};
 #[cfg(test)]
 use libc::{pthread_self, pthread_t};
-use libc::{CLOCK_UPTIME_RAW, clockid_t, sysctlbyname};
 
 use crate::tune;
 

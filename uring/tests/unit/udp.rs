@@ -432,7 +432,7 @@ fn a_batch_without_destinations_is_rejected() {
     ptr: b"ping".as_ptr(),
     len: 4,
   }];
-  let res = send_batch_raw(-1, &pkt_li, &[]);
+  let res = send_batch_raw(-1, &pkt_li, &[], false);
   let Some(Err(err)) = res else {
     panic!("a destination-less batch must fail before any syscall");
   };
@@ -442,7 +442,7 @@ fn a_batch_without_destinations_is_rejected() {
 /// An empty queue stays a zero-send, and one broadcast address covers the batch.
 #[test]
 fn an_empty_batch_reports_zero_before_any_destination_check() {
-  let res = send_batch_raw(-1, &[], &[]);
+  let res = send_batch_raw(-1, &[], &[], false);
   assert_eq!(res, Some(Ok(0)), "an empty queue is not a wait");
 }
 
