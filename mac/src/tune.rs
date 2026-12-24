@@ -8,9 +8,6 @@
 use core::time::Duration;
 use std::ffi::OsStr;
 
-/// Core class the QoS mapping keys on; only the macOS layers ask for it.
-#[cfg(target_os = "macos")]
-use hio_trait::CoreKind;
 use hio_trait::NS_PER_SEC;
 
 /// Smallest base page any supported target reports.
@@ -46,16 +43,6 @@ pub(crate) const fn event_loop_qos() -> u32 {
 #[inline]
 pub(crate) const fn background_qos() -> u32 {
   QOS_UTILITY
-}
-
-/// Quality-of-service class that matches the class of one core.
-#[cfg(target_os = "macos")]
-#[inline]
-pub(crate) const fn qos_for_core(kind: CoreKind) -> u32 {
-  match kind {
-    CoreKind::Perf => QOS_USER_INTERACTIVE,
-    CoreKind::Eff => QOS_UTILITY,
-  }
 }
 
 /// Rounds a bounded wait up to a whole timer tick.

@@ -50,6 +50,10 @@ default-features = false
 [lints]
 workspace = true
 
+[target."cfg(unix)".dependencies.libc]
+version = "0.2.192"
+default-features = false
+
 [dev-dependencies.hio_test_support]
 path = "../../core/test/test_support"
 version = "0.1.0"
@@ -95,4 +99,8 @@ required-features = ["std"]
 
 [[test]]
 name = "unit_cap"
+required-features = ["std"]
+
+[[test]]
+name = "block_prim"
 required-features = ["std"]

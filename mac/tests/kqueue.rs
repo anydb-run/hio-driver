@@ -207,50 +207,32 @@ fn topo_pin_and_verify() {
     let target = *target;
     let id_li = allowed_li.clone();
     thread::spawn(move || {
-      let other = id_li.iter().map(|cpu| cpu.id).find(|&id| id != target.id);
       assert!(
         !MacTopo::pin_verify(target.id),
         "a fresh thread must not verify as pinned"
       );
-      MacTopo::pin_current(&target).expect("pin the calling thread");
+      let err = MacTopo::pin_current(&target).expect_err("macOS lacks hard CPU pinning");
+      assert_eq!(err.kind(), io::ErrorKind::Unsupported);
       assert!(
-        MacTopo::pin_verify(target.id),
-        "the pinned cpu must verify on its own thread"
+        !MacTopo::pin_verify(target.id),
+        "unsupported pin_current must never report pin_verify == true"
       );
-      if let Some(other) = other {
-        assert!(
-          !MacTopo::pin_verify(other),
-          "another cpu must not verify on a pinned thread"
-        );
+      if let Some(other) = id_li.iter().map(|cpu| cpu.id).find(|&id| id != target.id) {
+        assert!(!MacTopo::pin_verify(other));
       }
-    })
-    .join()
-    .expect("pin verification thread");
-  }
-
-  // On Apple Silicon the pin is expressed through the QoS class, so a class set
-  // from outside the backend must invalidate the verification.
-  #[cfg(target_arch = "aarch64")]
-  {
-    let target = eff.unwrap_or(perf);
-    thread::spawn(move || {
-      MacTopo::pin_current(&target).expect("pin the calling thread");
-      assert!(MacTopo::pin_verify(target.id), "the pinned cpu must verify");
-      let mut flipped = false;
       for class in [QOS_CLASS_BACKGROUND, QOS_CLASS_USER_INTERACTIVE] {
         // SAFETY: the call only changes the scheduling class of the calling
         // thread and takes no pointer argument.
         let res = unsafe { pthread_set_qos_class_self_np(class, 0) };
         assert_eq!(res, 0, "set the qos class of the calling thread");
-        if !MacTopo::pin_verify(target.id) {
-          flipped = true;
-          break;
-        }
+        assert!(
+          !MacTopo::pin_verify(target.id),
+          "QoS hints must never spoof CPU pin verification"
+        );
       }
-      assert!(flipped, "an external qos class must break pin verification");
     })
     .join()
-    .expect("qos flip thread");
+    .expect("pin verification thread");
   }
 }
 

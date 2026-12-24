@@ -33,6 +33,8 @@
 
 extern crate alloc;
 
+#[cfg(feature = "std")]
+mod block;
 mod buf_io;
 mod error;
 #[cfg(all(feature = "ext", feature = "std"))]
@@ -47,6 +49,8 @@ mod spill;
 #[cfg(all(feature = "watch", feature = "std"))]
 pub mod watch;
 
+#[cfg(all(feature = "std", unix))]
+pub use block::{block_size_byte_fd, discard_range_fd, logical_sector_byte_fd};
 pub use buf_io::{DirectBufWriter, FileBufReader, FileBufWriter, FlushMode};
 pub use error::{FsError, Result};
 pub use file::File;

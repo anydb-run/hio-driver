@@ -34,15 +34,16 @@ fn qos_entry_point_classifies_the_calling_thread() {
   assert_eq!(qos_self(), Some(QOS_UTILITY), "worker hook applies utility");
 }
 
-/// A driver built after an efficiency-core pin must keep that class.
+/// Applying QoS hints must never masquerade as hard CPU pinning.
 #[test]
-fn event_loop_qos_respects_an_existing_pin() {
-  PINNED_HINT.with(|hint| hint.set(Some((1, QOS_UTILITY))));
+fn qos_hints_never_verify_hard_pinning() {
+  let topo = MacTopo::probe().expect("probe topology");
+  let cpu = topo.allowed_cpu_li()[0];
+  apply_background_qos();
+  assert!(!MacTopo::pin_verify(cpu.id));
   apply_event_loop_qos();
-  assert_eq!(
-    qos_self(),
-    Some(QOS_UTILITY),
-    "driver construction must not undo a pinned efficiency class"
-  );
-  PINNED_HINT.with(|hint| hint.set(None));
+  assert!(!MacTopo::pin_verify(cpu.id));
+  let err = MacTopo::pin_current(&cpu).expect_err("macOS rejects hard CPU pinning");
+  assert_eq!(err.kind(), io::ErrorKind::Unsupported);
+  assert!(!MacTopo::pin_verify(cpu.id));
 }

@@ -24,7 +24,7 @@ use core::{
   ptr,
 };
 
-use hio_buf::{AlignedBuf, io_align};
+use hio_buf::{AlignedBuf, block_io_align, io_align};
 use hio_trait::{ErrorKind, FsExtDriver, IoBuf, IoBufMut, IoError, IoResult, IoSliceRaw, SetLen};
 
 /// Largest number of fixed-buffer slots the kernel table accepts (`1 << 15`).
@@ -33,9 +33,13 @@ pub const MAX_FIXED_BUF_SLOT: usize = 1 << 15;
 /// Error text when the requested slot count is zero or exceeds the kernel limit.
 const TXT_INVALID_SLOT_CNT: &str = "fixed buffer slot count must be in 1..=32768";
 
-/// Error text when the block size is zero or not aligned to `io_align()`.
+/// Error text when the block size is zero or not aligned to `align`.
 const TXT_INVALID_BLOCK_SIZE: &str =
-  "fixed buffer block size must be a positive multiple of io_align";
+  "fixed buffer block size must be a positive multiple of alignment";
+
+/// Error text when the requested alignment is invalid.
+const TXT_INVALID_ALIGN: &str =
+  "fixed buffer alignment must be a power of two >= io_align";
 
 /// Error text when a source slice exceeds the slot capacity.
 const TXT_COPY_OVERFLOW: &str = "source slice exceeds fixed buffer capacity";
@@ -56,6 +60,8 @@ struct PoolState<D: FsExtDriver> {
   free_li: Vec<u16>,
   /// Aligned byte size of each slot.
   block_size: usize,
+  /// Guaranteed base alignment of each slot.
+  align: usize,
   /// Whether `driver.register_buf_li` succeeded and has not been undone yet.
   registered: bool,
 }
@@ -133,8 +139,8 @@ impl<D: FsExtDriver> Debug for FixedBufPool<D> {
 }
 
 impl<D: FsExtDriver> FixedBufPool<D> {
-  /// Allocates `slot_cnt` aligned blocks of `block_size` bytes and registers
-  /// them with `driver`.
+  /// Allocates `slot_cnt` aligned blocks of `block_size` bytes with [`io_align`]
+  /// alignment and registers them with `driver`.
   ///
   /// # Errors
   ///
@@ -144,10 +150,35 @@ impl<D: FsExtDriver> FixedBufPool<D> {
   /// `ErrorKind::OutOfMemory` if allocation fails, and forwards any failure
   /// returned by [`FsExtDriver::register_buf_li`] without falling back.
   pub fn new(driver: Rc<D>, slot_cnt: usize, block_size: usize) -> IoResult<Self> {
+    Self::new_with_align(driver, slot_cnt, block_size, io_align())
+  }
+
+  /// Allocates `slot_cnt` blocks of `block_size` bytes aligned to at least 16 KiB
+  /// (`max(io_align(), ALIGN_16K)`) and registers them with `driver`.
+  pub fn new_16k(driver: Rc<D>, slot_cnt: usize, block_size: usize) -> IoResult<Self> {
+    Self::new_with_align(driver, slot_cnt, block_size, block_io_align())
+  }
+
+  /// Allocates `slot_cnt` blocks of `block_size` bytes aligned to `align` and
+  /// registers them with `driver`.
+  ///
+  /// # Errors
+  ///
+  /// Returns `ErrorKind::InvalidInput` when `align` is not a power of two `>= io_align()`,
+  /// when `slot_cnt` is zero or exceeds [`MAX_FIXED_BUF_SLOT`], when `block_size` is
+  /// zero or not a multiple of `align`, or when the total byte size overflows `usize`.
+  pub fn new_with_align(
+    driver: Rc<D>,
+    slot_cnt: usize,
+    block_size: usize,
+    align: usize,
+  ) -> IoResult<Self> {
+    if !align.is_power_of_two() || align < io_align() {
+      return Err(IoError::invalid_input(TXT_INVALID_ALIGN));
+    }
     if slot_cnt == 0 || slot_cnt > MAX_FIXED_BUF_SLOT {
       return Err(IoError::invalid_input(TXT_INVALID_SLOT_CNT));
     }
-    let align = io_align();
     if block_size == 0 || !block_size.is_multiple_of(align) {
       return Err(IoError::invalid_input(TXT_INVALID_BLOCK_SIZE));
     }
@@ -169,8 +200,8 @@ impl<D: FsExtDriver> FixedBufPool<D> {
       .map_err(|_| IoError::new(ErrorKind::OutOfMemory))?;
 
     for idx in 0..slot_cnt {
-      let buf =
-        AlignedBuf::try_with_cap(block_size).map_err(|_| IoError::new(ErrorKind::OutOfMemory))?;
+      let buf = AlignedBuf::try_with_cap_align(block_size, align)
+        .map_err(|_| IoError::new(ErrorKind::OutOfMemory))?;
       iov_li.push(IoSliceRaw {
         ptr: buf.as_ptr(),
         len: block_size,
@@ -191,9 +222,16 @@ impl<D: FsExtDriver> FixedBufPool<D> {
         backing_li,
         free_li,
         block_size,
+        align,
         registered: true,
       })),
     })
+  }
+
+  /// Byte alignment guaranteed for every slot in this pool.
+  #[inline]
+  pub fn align(&self) -> usize {
+    self.state.borrow().align
   }
 
   /// Total number of registered slots (the explicit capacity limit).
@@ -270,6 +308,12 @@ impl<D: FsExtDriver> FixedBuf<D> {
   #[inline]
   pub fn slot(&self) -> u16 {
     self.slot
+  }
+
+  /// Byte alignment guaranteed for this buffer's base address.
+  #[inline]
+  pub fn align(&self) -> usize {
+    self.buf.align()
   }
 
   /// Total aligned capacity in bytes.

@@ -2,15 +2,16 @@
 
 use std::{
   future::Future,
+  mem::MaybeUninit,
   os::fd::{AsRawFd, RawFd},
 };
 
 #[cfg(feature = "poll")]
 use hio_epoll::EpollFile;
 use hio_trait::{
-  Advise, BufResult, BulkDirEntry, DirEntry, FileStat, FsBulkDirDriver, FsDriver, FsExtDriver,
-  IoBuf, IoBufMut, IoResult, IoSliceRaw, IoVecBuf, IoVecBufMut, OpenOpt, PathOwned, PathView,
-  SyncMode, VolumeInfo,
+  Advise, BufResult, BulkDirEntry, DirEntry, ErrorKind, FileStat, FsBulkDirDriver, FsDriver,
+  FsExtDriver, IoBuf, IoBufMut, IoError, IoResult, IoSliceRaw, IoVecBuf, IoVecBufMut, OpenOpt,
+  PathOwned, PathView, SyncMode, VolumeInfo,
 };
 #[cfg(all(feature = "uring", feature = "poll"))]
 use hio_trait::{TXT_FOREIGN_HANDLE, foreign_handle};
@@ -145,6 +146,155 @@ impl LinuxDriver {
       }
       #[cfg(all(feature = "uring", feature = "poll"))]
       _ => Err(foreign_handle(TXT_FOREIGN_HANDLE)),
+    }
+  }
+
+  /// Queries usable capacity in bytes (`BLKGETSIZE64` on Linux block devices,
+  /// `fstat.st_size` on regular files).
+  pub async fn block_size_byte(&self, file: &LinuxFile) -> IoResult<u64> {
+    let fd = file.raw_fd();
+    if fd < 0 {
+      return Err(IoError::new(ErrorKind::InvalidInput));
+    }
+    let st = fstat_raw(fd)?;
+    if (st.st_mode & libc::S_IFMT) == libc::S_IFBLK {
+      const BLKGETSIZE64: libc::Ioctl = 0x8008_1272_u32 as libc::Ioctl;
+      let mut size: u64 = 0;
+      // SAFETY: `fd` is a live block-device descriptor and `size` is a writable `u64`.
+      let rc = unsafe { libc::ioctl(fd, BLKGETSIZE64, &raw mut size) };
+      if rc < 0 {
+        return Err(std::io::Error::last_os_error().into());
+      }
+      return Ok(size);
+    }
+    Ok(u64::try_from(st.st_size).unwrap_or(0))
+  }
+
+  /// Queries logical sector size in bytes (`BLKSSZGET` on Linux block devices,
+  /// page size / 4096 on regular files).
+  pub fn logical_sector_byte(&self, file: &LinuxFile) -> IoResult<u32> {
+    let fd = file.raw_fd();
+    if fd < 0 {
+      return Err(IoError::new(ErrorKind::InvalidInput));
+    }
+    let st = fstat_raw(fd)?;
+    if (st.st_mode & libc::S_IFMT) == libc::S_IFBLK {
+      const BLKSSZGET: libc::Ioctl = 0x1268 as libc::Ioctl;
+      let mut ssz: libc::c_int = 0;
+      // SAFETY: `fd` is a live block-device descriptor and `ssz` is a writable `c_int`.
+      let rc = unsafe { libc::ioctl(fd, BLKSSZGET, &raw mut ssz) };
+      if rc < 0 {
+        return Err(std::io::Error::last_os_error().into());
+      }
+      let val = u32::try_from(ssz).map_err(|_| IoError::new(ErrorKind::InvalidData))?;
+      if val == 0 || !val.is_power_of_two() {
+        return Err(IoError::new(ErrorKind::InvalidData));
+      }
+      return Ok(val);
+    }
+    // SAFETY: `sysconf(_SC_PAGESIZE)` has no preconditions.
+    let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
+    Ok(u32::try_from(page).unwrap_or(4096).max(4096))
+  }
+
+  /// Discards `[offset, offset + len)` via `BLKDISCARD` on block devices or
+  /// `fallocate(FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE)` on regular files.
+  pub async fn discard_range(&self, file: &LinuxFile, offset: u64, len: u64) -> IoResult<()> {
+    if len == 0 {
+      return Ok(());
+    }
+    if offset.checked_add(len).is_none() {
+      return Err(IoError::new(ErrorKind::InvalidInput));
+    }
+    let fd = file.raw_fd();
+    if fd < 0 {
+      return Err(IoError::new(ErrorKind::InvalidInput));
+    }
+    let st = fstat_raw(fd)?;
+    let kind = st.st_mode & libc::S_IFMT;
+    if kind == libc::S_IFBLK {
+      const BLKDISCARD: libc::Ioctl = 0x1277 as libc::Ioctl;
+      let range: [u64; 2] = [offset, len];
+      loop {
+        // SAFETY: `fd` is a live block-device descriptor and `range` holds two `u64`s.
+        let rc = unsafe { libc::ioctl(fd, BLKDISCARD, range.as_ptr()) };
+        if rc == 0 {
+          return Ok(());
+        }
+        let err = std::io::Error::last_os_error();
+        if err.kind() == std::io::ErrorKind::Interrupted {
+          continue;
+        }
+        if matches!(
+          err.raw_os_error(),
+          Some(libc::EOPNOTSUPP | libc::ENOTTY | libc::ENOSYS)
+        ) {
+          return Err(IoError::new(ErrorKind::Unsupported));
+        }
+        return Err(err.into());
+      }
+    }
+    if kind == libc::S_IFREG {
+      let max_off = libc::off_t::MAX as u64;
+      if offset.checked_add(len).is_none_or(|end| end > max_off) {
+        return Err(IoError::new(ErrorKind::InvalidInput));
+      }
+      loop {
+        // SAFETY: `fd` is a live regular file descriptor and `offset`/`len` fit in `off_t`.
+        let rc = unsafe {
+          libc::fallocate(
+            fd,
+            libc::FALLOC_FL_PUNCH_HOLE | libc::FALLOC_FL_KEEP_SIZE,
+            offset as libc::off_t,
+            len as libc::off_t,
+          )
+        };
+        if rc == 0 {
+          return Ok(());
+        }
+        let err = std::io::Error::last_os_error();
+        if err.kind() == std::io::ErrorKind::Interrupted {
+          continue;
+        }
+        if matches!(err.raw_os_error(), Some(libc::EOPNOTSUPP | libc::ENOSYS)) {
+          return Err(IoError::new(ErrorKind::Unsupported));
+        }
+        return Err(err.into());
+      }
+    }
+    Err(IoError::new(ErrorKind::Unsupported))
+  }
+
+  /// Preallocates and extends `file` to at least `len` bytes using `fallocate`.
+  pub async fn preallocate(&self, file: &LinuxFile, len: u64) -> IoResult<()> {
+    if len == 0 {
+      return Ok(());
+    }
+    let st = self.file_stat(file).await?;
+    if st.size >= len {
+      return Ok(());
+    }
+    self.file_alloc(file, 0, len).await?;
+    let after = self.file_stat(file).await?;
+    if after.size < len {
+      self.file_set_len(file, len).await?;
+    }
+    Ok(())
+  }
+}
+
+fn fstat_raw(fd: RawFd) -> IoResult<libc::stat> {
+  let mut st = MaybeUninit::<libc::stat>::uninit();
+  loop {
+    // SAFETY: `fd` is an open file descriptor and `st` is writable.
+    let rc = unsafe { libc::fstat(fd, st.as_mut_ptr()) };
+    if rc == 0 {
+      // SAFETY: `fstat` succeeded and initialized `st`.
+      return Ok(unsafe { st.assume_init() });
+    }
+    let err = std::io::Error::last_os_error();
+    if err.kind() != std::io::ErrorKind::Interrupted {
+      return Err(err.into());
     }
   }
 }

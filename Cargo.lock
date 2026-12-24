@@ -116,6 +116,7 @@ dependencies = [
  "hio_test_support",
  "hio_trait",
  "hio_win",
+ "libc",
  "thiserror",
 ]
 

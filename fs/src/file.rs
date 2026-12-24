@@ -19,6 +19,8 @@ use crate::{
   op::{PathArg, read_to_end, read_to_end_with_stat},
   opt::OpenOpt,
 };
+#[cfg(all(feature = "std", unix))]
+use crate::block::{block_size_byte_fd, discard_range_fd, logical_sector_byte_fd};
 
 /// One open file owned by a driver.
 ///
@@ -196,6 +198,26 @@ impl<D: FsDriver> File<D> {
     self.driver.file_alloc(self.raw(), off, len).await
   }
 
+  /// Preallocates and extends a file to at least `len` bytes.
+  ///
+  /// On Linux this reserves extents via `fallocate`, and on macOS/Windows it
+  /// reserves blocks and extends the file size when smaller than `len`.
+  pub async fn preallocate(&self, len: u64) -> IoResult<()> {
+    if len == 0 {
+      return Ok(());
+    }
+    let st = self.stat().await?;
+    if st.size >= len {
+      return Ok(());
+    }
+    self.allocate(0, len).await?;
+    let after = self.stat().await?;
+    if after.size < len {
+      self.set_len(len).await?;
+    }
+    Ok(())
+  }
+
   /// Applies an access pattern hint to `len` bytes from `off`.
   ///
   /// # Errors
@@ -294,6 +316,32 @@ impl<D: FsDriver> AsDriverFile<D> for File<D> {
   #[inline]
   fn driver_file(&self) -> &D::File {
     self.raw()
+  }
+}
+
+#[cfg(all(feature = "std", unix))]
+impl<D: FsDriver> File<D>
+where
+  D::File: AsRawFd,
+{
+  /// Queries the usable capacity in bytes (`BLKGETSIZE64` on Linux block devices,
+  /// file length on regular files).
+  pub async fn block_size_byte(&self) -> IoResult<u64> {
+    block_size_byte_fd(self.as_raw_fd())
+  }
+
+  /// Queries the logical sector size in bytes (`BLKSSZGET` on Linux block devices,
+  /// `io_align()` on regular files and non-Linux hosts).
+  pub async fn logical_sector_byte(&self) -> IoResult<u32> {
+    logical_sector_byte_fd(self.as_raw_fd())
+  }
+
+  /// Discards or punches a hole over `[offset, offset + len)`.
+  ///
+  /// Returns [`hio_trait::ErrorKind::Unsupported`] explicitly on platforms without
+  /// `BLKDISCARD` / `FALLOC_FL_PUNCH_HOLE`.
+  pub async fn discard_range(&self, offset: u64, len: u64) -> IoResult<()> {
+    discard_range_fd(self.as_raw_fd(), offset, len)
   }
 }
 

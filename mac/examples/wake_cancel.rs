@@ -61,9 +61,10 @@ mod imp {
     let topo = MacPlatform::probe_topo()?;
     let cpu_li = topo.allowed_cpu_li();
     assert!(!cpu_li.is_empty(), "the kernel must report a CPU");
-    // macOS cannot pin a thread id, so placement asks for the QoS class of the
-    // chosen core instead and adds a Mach cache-affinity hint beside it.
-    MacTopo::pin_current(&cpu_li[0])?;
+    // macOS has no hard CPU pinning syscall, so `MacTopo::pin_current` rejects
+    // hard pinning; `MacDriver::new` still applies the interactive QoS hint.
+    let err = MacTopo::pin_current(&cpu_li[0]).expect_err("macOS lacks hard CPU pinning");
+    assert_eq!(err.kind(), io::ErrorKind::Unsupported);
 
     let (driver, wake) = MacPlatform::new_driver(&DriverCfg::new())?;
 

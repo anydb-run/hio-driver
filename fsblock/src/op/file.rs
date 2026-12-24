@@ -2,7 +2,7 @@
 
 use std::{
   future::Future,
-  io,
+  io::{self, Error as StdIoError, ErrorKind as StdErrorKind},
   os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd},
   rc::Rc,
   time::Instant,
@@ -18,9 +18,9 @@ use hio_posix::{
   guard::{check_raw_fd, set_cloexec},
 };
 use hio_trait::{
-  Advise, BufRawGuard, BufResult, FileStat, IoBuf, IoBufMut, IoError, IoResult, IoVecBuf,
-  IoVecBufMut, OpenOpt, PathView, SyncMode, TXT_FILE_CLOSED, TXT_FOREIGN_FILE, VecMutRawGuard,
-  VecRawGuard,
+  Advise, BufRawGuard, BufResult, ErrorKind, FileStat, IoBuf, IoBufMut, IoError, IoResult,
+  IoVecBuf, IoVecBufMut, OpenOpt, PathView, SyncMode, TXT_FILE_CLOSED, TXT_FOREIGN_FILE,
+  VecMutRawGuard, VecRawGuard,
 };
 use libc::{F_RDLCK, F_UNLCK, F_WRLCK, c_int, c_short, fstat, ftruncate, off_t};
 
@@ -585,5 +585,175 @@ where
     let fl = fl_res?;
     let pool = host.fs_pool()?;
     run_fd_blocking_unit(pool, fd_rc, move |fd| unlock_fd(fd, &fl)).await
+  }
+}
+
+/// Queries the byte capacity of `file` (`BLKGETSIZE64` on Linux block devices,
+/// `fstat.st_size` on regular files).
+pub fn file_block_size_byte<'a, H>(
+  host: &'a H,
+  file: &'a BlockFile<H::Owner>,
+) -> impl Future<Output = IoResult<u64>> + use<'a, H>
+where
+  H: FsBlockHost,
+{
+  let target = file_target(host, file);
+  async move {
+    let fd_rc = target?;
+    let pool = host.fs_pool()?;
+    run_fd_blocking(pool, fd_rc, |fd| {
+      let st = stat_retry(|slot| {
+        // SAFETY: `slot` is writable and `fd` is kept open by the worker payload.
+        unsafe { fstat(fd, slot) }
+      })?;
+      #[cfg(target_os = "linux")]
+      if (st.st_mode & libc::S_IFMT) == libc::S_IFBLK {
+        const BLKGETSIZE64: libc::Ioctl = 0x8008_1272_u32 as libc::Ioctl;
+        let mut size: u64 = 0;
+        // SAFETY: `fd` is a live block-device descriptor and `size` is a writable `u64`.
+        let rc = unsafe { libc::ioctl(fd, BLKGETSIZE64, &raw mut size) };
+        if rc < 0 {
+          return Err(StdIoError::last_os_error().into());
+        }
+        return Ok(size);
+      }
+      Ok(u64::try_from(st.st_size).unwrap_or(0))
+    })
+    .await
+  }
+}
+
+/// Queries the logical sector size in bytes (`BLKSSZGET` on Linux block devices,
+/// system page size / 4096 on regular files).
+pub fn file_logical_sector_byte<'a, H>(
+  host: &'a H,
+  file: &'a BlockFile<H::Owner>,
+) -> impl Future<Output = IoResult<u32>> + use<'a, H>
+where
+  H: FsBlockHost,
+{
+  let target = file_target(host, file);
+  async move {
+    let fd_rc = target?;
+    let pool = host.fs_pool()?;
+    run_fd_blocking(pool, fd_rc, |fd| {
+      #[cfg(target_os = "linux")]
+      {
+        let st = stat_retry(|slot| {
+          // SAFETY: `slot` is writable and `fd` is kept open by the worker payload.
+          unsafe { fstat(fd, slot) }
+        })?;
+        if (st.st_mode & libc::S_IFMT) == libc::S_IFBLK {
+          const BLKSSZGET: libc::Ioctl = 0x1268 as libc::Ioctl;
+          let mut ssz: c_int = 0;
+          // SAFETY: `fd` is a live block-device descriptor and `ssz` is a writable `c_int`.
+          let rc = unsafe { libc::ioctl(fd, BLKSSZGET, &raw mut ssz) };
+          if rc < 0 {
+            return Err(StdIoError::last_os_error().into());
+          }
+          let val = u32::try_from(ssz).map_err(|_| IoError::new(ErrorKind::InvalidData))?;
+          if val == 0 || !val.is_power_of_two() {
+            return Err(IoError::new(ErrorKind::InvalidData));
+          }
+          return Ok(val);
+        }
+      }
+      let _ = fd;
+      // SAFETY: `sysconf(_SC_PAGESIZE)` has no preconditions.
+      let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
+      let val = u32::try_from(page).unwrap_or(4096).max(4096);
+      Ok(val)
+    })
+    .await
+  }
+}
+
+/// Discards or punches a hole over `[off, off + len)` on the worker pool.
+pub fn file_discard_range<'a, H>(
+  host: &'a H,
+  file: &'a BlockFile<H::Owner>,
+  off: u64,
+  len: u64,
+) -> impl Future<Output = IoResult<()>> + use<'a, H>
+where
+  H: FsBlockHost,
+{
+  let target = file_target(host, file);
+  async move {
+    let fd_rc = target?;
+    if len == 0 {
+      return Ok(());
+    }
+    if off.checked_add(len).is_none() {
+      return Err(range_error());
+    }
+    let pool = host.fs_pool()?;
+    run_fd_blocking_unit(pool, fd_rc, move |fd| {
+      #[cfg(target_os = "linux")]
+      {
+        let st = stat_retry(|slot| {
+          // SAFETY: `slot` is writable and `fd` is kept open by the worker payload.
+          unsafe { fstat(fd, slot) }
+        })?;
+        let kind = st.st_mode & libc::S_IFMT;
+        if kind == libc::S_IFBLK {
+          const BLKDISCARD: libc::Ioctl = 0x1277 as libc::Ioctl;
+          let range: [u64; 2] = [off, len];
+          loop {
+            // SAFETY: `fd` is a live block-device descriptor and `range` holds two `u64`s.
+            let rc = unsafe { libc::ioctl(fd, BLKDISCARD, range.as_ptr()) };
+            if rc == 0 {
+              return Ok(());
+            }
+            let err = StdIoError::last_os_error();
+            if err.kind() == StdErrorKind::Interrupted {
+              continue;
+            }
+            if matches!(
+              err.raw_os_error(),
+              Some(libc::EOPNOTSUPP | libc::ENOTTY | libc::ENOSYS)
+            ) {
+              return Err(IoError::new(ErrorKind::Unsupported));
+            }
+            return Err(err.into());
+          }
+        }
+        if kind == libc::S_IFREG {
+          if off.checked_add(len).is_none_or(|end| end > MAX_OFF) {
+            return Err(range_error());
+          }
+          loop {
+            // SAFETY: `fd` is a live regular file descriptor and `off`/`len` fit in `off_t`.
+            let rc = unsafe {
+              libc::fallocate(
+                fd,
+                libc::FALLOC_FL_PUNCH_HOLE | libc::FALLOC_FL_KEEP_SIZE,
+                off as off_t,
+                len as off_t,
+              )
+            };
+            if rc == 0 {
+              return Ok(());
+            }
+            let err = StdIoError::last_os_error();
+            if err.kind() == StdErrorKind::Interrupted {
+              continue;
+            }
+            if matches!(err.raw_os_error(), Some(libc::EOPNOTSUPP | libc::ENOSYS)) {
+              return Err(IoError::new(ErrorKind::Unsupported));
+            }
+            return Err(err.into());
+          }
+        }
+        Err(IoError::new(ErrorKind::Unsupported))
+      }
+      #[cfg(not(target_os = "linux"))]
+      {
+        let _ = (fd, StdErrorKind::Interrupted);
+        let _ = StdIoError::last_os_error();
+        Err(IoError::new(ErrorKind::Unsupported))
+      }
+    })
+    .await
   }
 }

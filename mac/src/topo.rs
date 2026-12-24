@@ -1,15 +1,14 @@
 //! macOS hardware topology probing, QoS placement and monotonic clock.
 //!
-//! Apple Silicon splits its cores into performance and efficiency classes, but
-//! the kernel offers no core pinning system call. The backend therefore derives
-//! the class of every logical CPU from the `hw.perflevel*` sysctls and, at
-//! placement time, asks the scheduler for the matching quality-of-service class
-//! together with a Mach cache-affinity hint.
+//! Apple Silicon splits its cores into performance and efficiency classes, and
+//! macOS exposes no hard CPU core pinning system call. The backend therefore
+//! derives the class of every logical CPU from the `hw.perflevel*` sysctls,
+//! applies quality-of-service classes to the event loop and background workers,
+//! and rejects hard CPU pinning requests as unsupported.
 
 #![cfg(target_os = "macos")]
 
 use std::{
-  cell::Cell,
   env,
   ffi::{CStr, c_int, c_uint},
   io,
@@ -21,11 +20,9 @@ use std::{
 use hio_trait::{
   Clock, CoreKind, CpuInfo, IoError, IoResult, NumaId, ProfileEnv, ProfilePreset, Topology,
 };
-use libc::{
-  CLOCK_UPTIME_RAW, KERN_INVALID_POLICY, KERN_NOT_SUPPORTED, KERN_SUCCESS, THREAD_AFFINITY_POLICY,
-  THREAD_AFFINITY_POLICY_COUNT, boolean_t, clockid_t, pthread_mach_thread_np, pthread_self,
-  pthread_t, sysctlbyname, thread_affinity_policy, thread_policy_get, thread_policy_set,
-};
+#[cfg(test)]
+use libc::{pthread_self, pthread_t};
+use libc::{CLOCK_UPTIME_RAW, clockid_t, sysctlbyname};
 
 use crate::tune;
 
@@ -44,19 +41,12 @@ const KEY_PHYSICAL: &[u8] = b"physicalcpu";
 unsafe extern "C" {
   fn clock_gettime_nsec_np(clock_id: clockid_t) -> u64;
   fn pthread_set_qos_class_self_np(qos_class: c_uint, relative_priority: c_int) -> c_int;
+  #[cfg(test)]
   fn pthread_get_qos_class_np(
     pthread: pthread_t,
     qos_class: *mut c_uint,
     relative_priority: *mut c_int,
   ) -> c_int;
-}
-
-thread_local! {
-  /// Quality-of-service class applied by the last pin of the calling thread.
-  ///
-  /// Mach rejects affinity queries on some kernels, so this hint lets
-  /// `MacTopo::pin_verify` still confirm the placement it requested.
-  static PINNED_HINT: Cell<Option<(u16, c_uint)>> = const { Cell::new(None) };
 }
 
 /// Nanoseconds elapsed on the unsleeping monotonic clock.
@@ -80,6 +70,7 @@ fn invalid_cfg() -> IoError {
 }
 
 /// Reads the quality-of-service class of the calling thread.
+#[cfg(test)]
 pub(crate) fn qos_self() -> Option<c_uint> {
   let mut qos: c_uint = 0;
   // SAFETY: the calling thread is queried, `qos` is writable, and the optional
@@ -106,14 +97,8 @@ pub(crate) fn set_qos(qos: c_uint) -> IoResult<()> {
 }
 
 /// Applies the loop class to the calling thread, best effort.
-///
-/// A thread already placed by [`Topology::pin_current`] keeps the class of the
-/// core it was pinned to: on Apple silicon that class is the only observable
-/// part of the pin, so a later driver construction must not turn an efficiency
-/// core into an interactive one.
 pub fn apply_event_loop_qos() {
-  let qos = PINNED_HINT.with(|hint| hint.get().map_or_else(tune::event_loop_qos, |(_, qos)| qos));
-  let _ = set_qos(qos);
+  let _ = set_qos(tune::event_loop_qos());
 }
 
 /// Applies the utility class to the calling worker thread, best effort.
@@ -189,18 +174,14 @@ impl Topology for MacTopo {
     &self.cpu_li
   }
 
-  fn pin_current(cpu: &CpuInfo) -> IoResult<()> {
-    let qos = tune::qos_for_core(cpu.kind);
-    // A kernel without QoS classes still accepts the affinity hint, and a pin
-    // that cannot express its class must not fail the worker it placed.
-    let _ = set_qos(qos);
-    set_affinity(cpu.id)?;
-    PINNED_HINT.with(|hint| hint.set(Some((cpu.id, qos))));
-    Ok(())
+  fn pin_current(_cpu: &CpuInfo) -> IoResult<()> {
+    // macOS has no exclusive CPU pinning syscall; Mach `THREAD_AFFINITY_POLICY`
+    // and QoS classes are scheduler hints only and must never pose as hard pins.
+    Err(IoError::from(io::ErrorKind::Unsupported))
   }
 
-  fn pin_verify(cpu: u16) -> bool {
-    verify_affinity(cpu)
+  fn pin_verify(_cpu: u16) -> bool {
+    false
   }
 }
 
@@ -345,59 +326,6 @@ fn key_push_u32(buf: &mut [u8; KEY_BUF_LEN], pos: &mut usize, mut val: u32) -> O
     }
   }
   key_push(buf, pos, digit.get(ix..)?)
-}
-
-/// Tags the calling thread's cache affinity with the requested CPU.
-fn set_affinity(cpu: u16) -> IoResult<()> {
-  let mut policy = thread_affinity_policy {
-    affinity_tag: i32::from(cpu) + 1,
-  };
-  // SAFETY: the calling thread is the one being tagged; `policy` is a live,
-  // correctly typed policy whose one-element count matches the flavour, and
-  // the kernel only reads it.
-  let kr = unsafe {
-    thread_policy_set(
-      pthread_mach_thread_np(pthread_self()),
-      THREAD_AFFINITY_POLICY as _,
-      (&raw mut policy).cast(),
-      THREAD_AFFINITY_POLICY_COUNT,
-    )
-  };
-  match kr {
-    KERN_SUCCESS | KERN_NOT_SUPPORTED | KERN_INVALID_POLICY => Ok(()),
-    _ => Err(invalid_cfg()),
-  }
-}
-
-/// Reports whether the calling thread carries the affinity of `cpu`.
-fn verify_affinity(cpu: u16) -> bool {
-  let mut policy = thread_affinity_policy { affinity_tag: 0 };
-  let mut cnt = THREAD_AFFINITY_POLICY_COUNT;
-  let mut get_default: boolean_t = 0;
-  // SAFETY: the calling thread is queried; every out-parameter points at a
-  // live local of the exact type and count the kernel writes.
-  let kr = unsafe {
-    thread_policy_get(
-      pthread_mach_thread_np(pthread_self()),
-      THREAD_AFFINITY_POLICY as _,
-      (&raw mut policy).cast(),
-      &raw mut cnt,
-      &raw mut get_default,
-    )
-  };
-  if kr == KERN_SUCCESS {
-    return get_default == 0 && policy.affinity_tag == i32::from(cpu) + 1;
-  }
-  if kr != KERN_NOT_SUPPORTED && kr != KERN_INVALID_POLICY {
-    return false;
-  }
-  let Some((hint_id, qos)) = PINNED_HINT.with(|hint| hint.get()) else {
-    return false;
-  };
-  if hint_id != cpu {
-    return false;
-  }
-  qos_self() == Some(qos)
 }
 
 #[cfg(test)]
