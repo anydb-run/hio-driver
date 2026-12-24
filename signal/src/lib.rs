@@ -9,11 +9,11 @@
 //! - The one-shot [`ctrl_c`], [`wait`], [`wait_any`], [`shutdown`],
 //!   [`shutdown_all`] and [`reload`] functions arm, await once and release the
 //!   watch.
-//! - [`ShutdownFlag`] is a lock-free latch polled from another thread and
-//!   [`ReloadFlag`] is a monotonic reload generation with one cursor per
-//!   poller, while [`watch_with`] and its convenience forms arm a watch
-//!   synchronously and then forward each delivery to a callback on the executor
-//!   thread.
+//! - [`ShutdownFlag`] is a lock-free latch polled or awaited via
+//!   [`ShutdownFlag::wait`] across threads and [`ReloadFlag`] is a monotonic
+//!   reload generation with one cursor per poller, while [`watch_with`] and its
+//!   convenience forms arm a watch synchronously and then forward each delivery
+//!   to a callback on the executor thread.
 //! - [`Control`] folds the reload and shutdown signals into one
 //!   [`ControlEvent`] stream, mirroring an nginx-style service loop.
 //!
@@ -37,7 +37,7 @@ pub use chan::{
 };
 pub use error::SignalError;
 pub use flag::{
-  ReloadFlag, ShutdownFlag, SignalWatch, watch_control_with, watch_reload_with,
+  ReloadFlag, ShutdownFlag, ShutdownWait, SignalWatch, watch_control_with, watch_reload_with,
   watch_shutdown_all_with, watch_shutdown_with, watch_with,
 };
 pub use signal::{

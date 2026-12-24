@@ -10,14 +10,17 @@
 )]
 use std::{
   cell::{Cell, RefCell},
+  future::Future,
   io,
+  pin::Pin,
   rc::Rc,
   sync::Barrier,
+  task::{Context, Poll, Waker},
   thread,
   time::{Duration, Instant},
 };
 
-use hio_exec::{Executor, yield_now};
+use hio_exec::{Executor, select, yield_now};
 use hio_mock::MockDriver;
 use hio_signal::{
   Control, ControlEvent, ReloadFlag, ShutdownFlag, Signal, SignalError, ctrl_c, reload, shutdown,
@@ -751,4 +754,115 @@ fn error_maps_onto_io_error() {
     io::ErrorKind::BrokenPipe,
   ))));
   assert_eq!(err.kind(), io::ErrorKind::BrokenPipe);
+}
+
+#[test]
+fn shutdown_wait_resolves_immediately_when_already_set() {
+  let (_driver, exec) = setup();
+  let flag = ShutdownFlag::new();
+  flag.set();
+  let start = Instant::now();
+  exec.block_on(async {
+    flag.wait().await;
+  });
+  assert!(start.elapsed() < Duration::from_secs(1));
+}
+
+#[test]
+fn shutdown_wait_wakes_across_threads_without_polling() {
+  let (_driver, exec) = setup();
+  let flag = ShutdownFlag::new();
+  let remote = flag.clone();
+  let ready = Rc::new(Cell::new(false));
+  let start = Instant::now();
+
+  let waiter_ready = Rc::clone(&ready);
+  let flag_wait = flag.clone();
+  let fut = async move {
+    waiter_ready.set(true);
+    flag_wait.wait().await;
+  };
+
+  let barrier = Barrier::new(2);
+  thread::scope(|scope| {
+    scope.spawn(|| {
+      barrier.wait();
+      thread::sleep(Duration::from_millis(15));
+      remote.set_kind(SignalKind::Terminate);
+    });
+    barrier.wait();
+    exec.block_on(fut);
+  });
+
+  assert!(ready.get());
+  assert!(flag.hit());
+  assert_eq!(flag.kind(), Some(SignalKind::Terminate));
+  assert!(start.elapsed() < Duration::from_secs(2));
+}
+
+#[test]
+fn shutdown_wait_wakes_multiple_concurrent_waiters() {
+  let (_driver, exec) = setup();
+  let flag = ShutdownFlag::new();
+  let done = Rc::new(Cell::new(0usize));
+
+  let mut tasks = Vec::new();
+  for _ in 0..4 {
+    let f = flag.clone();
+    let d = Rc::clone(&done);
+    tasks.push(exec.spawn(async move {
+      f.wait().await;
+      d.set(d.get() + 1);
+    }));
+  }
+
+  let trigger = flag.clone();
+  let t = exec.spawn(async move {
+    yield_now().await;
+    yield_now().await;
+    trigger.set();
+  });
+
+  exec.block_on(async {
+    t.await.expect("trigger task");
+    for task in tasks {
+      task.await.expect("waiter task");
+    }
+  });
+  assert_eq!(done.get(), 4);
+}
+
+#[test]
+fn shutdown_wait_cancel_and_reset_keep_semantics() {
+  let (_driver, exec) = setup();
+  let flag = ShutdownFlag::new();
+
+  let mut cancelled = flag.wait();
+  let mut survivor = flag.wait();
+  let waker = Waker::noop();
+  let mut cx = Context::from_waker(waker);
+
+  assert!(Pin::new(&mut cancelled).poll(&mut cx).is_pending());
+  assert!(Pin::new(&mut survivor).poll(&mut cx).is_pending());
+  drop(cancelled);
+
+  flag.set();
+  // Even after reset(), an already-woken waiter finishes instead of hanging.
+  flag.reset();
+  assert_eq!(Pin::new(&mut survivor).poll(&mut cx), Poll::Ready(()));
+
+  // New wait after reset blocks until next set(), without spurious ready state.
+  let mut wait_again = flag.wait();
+  assert!(Pin::new(&mut wait_again).poll(&mut cx).is_pending());
+  drop(wait_again);
+
+  let flag_a = flag.clone();
+  exec.block_on(async {
+    let _ = select(flag_a.wait(), async {
+      yield_now().await;
+      flag.set();
+    })
+    .await;
+  });
+  assert!(flag.hit());
 }

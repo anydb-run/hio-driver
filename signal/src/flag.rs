@@ -15,11 +15,10 @@
 
 use std::{
   future::Future,
+  pin::Pin,
   rc::Rc,
-  sync::{
-    Arc,
-    atomic::{AtomicU8, AtomicU64, Ordering},
-  },
+  sync::atomic::Ordering,
+  task::{Context, Poll},
 };
 
 use hio_exec::{JoinHandle, try_spawn_local};
@@ -34,6 +33,202 @@ use crate::{
 const FLAG_IDLE: u8 = 0;
 /// Latch value set by [`ShutdownFlag::set`] instead of a signal.
 const FLAG_MANUAL: u8 = u8::MAX;
+
+mod wait_inner {
+  #![expect(
+    clippy::disallowed_types,
+    reason = "ShutdownFlag crosses core/thread boundaries and wakes parked waiters on set"
+  )]
+
+  use std::{
+    fmt::{Debug, Formatter, Result as FmtResult},
+    mem::replace,
+    sync::{
+      Arc, Mutex, PoisonError,
+      atomic::{AtomicU8, AtomicU64, Ordering},
+    },
+    task::Waker,
+  };
+
+  use super::FLAG_IDLE;
+
+  /// One slot in the cross-thread waiter slab.
+  pub(super) enum WaitSlot {
+    /// Active waiter registration with its allocation epoch.
+    Occupied { epoch: u64, waker: Waker },
+    /// Free slot chained onto `WaitSlab::free_head`.
+    Vacant { next_free: Option<usize> },
+  }
+
+  /// O(1) free-list slab of parked shutdown waiters.
+  pub(super) struct WaitSlab {
+    slot_li: Vec<WaitSlot>,
+    free_head: Option<usize>,
+    next_epoch: u64,
+  }
+
+  impl WaitSlab {
+    /// Creates an empty waiter slab.
+    const fn new() -> Self {
+      Self {
+        slot_li: Vec::new(),
+        free_head: None,
+        next_epoch: 1,
+      }
+    }
+
+    /// Inserts `waker` and returns its `(slot_index, epoch)` token.
+    fn insert(&mut self, waker: Waker) -> (usize, u64) {
+      let epoch = self.next_epoch;
+      self.next_epoch = self.next_epoch.wrapping_add(1);
+      while let Some(idx) = self.free_head {
+        if let WaitSlot::Vacant { next_free } = self.slot_li[idx] {
+          self.free_head = next_free;
+          self.slot_li[idx] = WaitSlot::Occupied { epoch, waker };
+          return (idx, epoch);
+        }
+        self.free_head = None;
+      }
+      let idx = self.slot_li.len();
+      self.slot_li.push(WaitSlot::Occupied { epoch, waker });
+      (idx, epoch)
+    }
+
+    /// Refreshes `waker` if `(idx, epoch)` is still registered.
+    ///
+    /// Returns `Ok(stale)` while still parked, or `Err(())` when already woken.
+    fn refresh(&mut self, idx: usize, epoch: u64, waker: &Waker) -> Result<Option<Waker>, ()> {
+      let Some(WaitSlot::Occupied {
+        epoch: cur_epoch,
+        waker: cur,
+      }) = self.slot_li.get_mut(idx)
+      else {
+        return Err(());
+      };
+      if *cur_epoch != epoch {
+        return Err(());
+      }
+      if cur.will_wake(waker) {
+        return Ok(None);
+      }
+      Ok(Some(replace(cur, waker.clone())))
+    }
+
+    /// Removes `(idx, epoch)` if still occupied, returning its waker for drop outside the lock.
+    fn remove(&mut self, idx: usize, epoch: u64) -> Option<Waker> {
+      let matches = matches!(
+        self.slot_li.get(idx),
+        Some(WaitSlot::Occupied { epoch: cur_epoch, .. }) if *cur_epoch == epoch
+      );
+      if !matches {
+        return None;
+      }
+      let prev = replace(
+        &mut self.slot_li[idx],
+        WaitSlot::Vacant {
+          next_free: self.free_head,
+        },
+      );
+      self.free_head = Some(idx);
+      match prev {
+        WaitSlot::Occupied { waker, .. } => Some(waker),
+        WaitSlot::Vacant { .. } => None,
+      }
+    }
+
+    /// Drains all currently occupied slots into `out` and returns them to the free list.
+    fn drain_into(&mut self, out: &mut Vec<Waker>) {
+      for (idx, slot) in self.slot_li.iter_mut().enumerate() {
+        if matches!(slot, WaitSlot::Occupied { .. }) {
+          let prev = replace(
+            slot,
+            WaitSlot::Vacant {
+              next_free: self.free_head,
+            },
+          );
+          self.free_head = Some(idx);
+          if let WaitSlot::Occupied { waker, .. } = prev {
+            out.push(waker);
+          }
+        }
+      }
+    }
+  }
+
+  /// Shared atomic state and cross-thread waiter list for [`super::ShutdownFlag`].
+  pub(super) struct FlagInner {
+    pub(super) raw: AtomicU8,
+    waiters: Mutex<WaitSlab>,
+  }
+
+  impl FlagInner {
+    /// Creates a new shared shutdown state initialized to idle.
+    pub(super) fn new_shared() -> Arc<Self> {
+      Arc::new(Self {
+        raw: AtomicU8::new(FLAG_IDLE),
+        waiters: Mutex::new(WaitSlab::new()),
+      })
+    }
+
+    /// Removes `(idx, epoch)` outside the ready path (used on future drop).
+    pub(super) fn remove_waiter(&self, idx: usize, epoch: u64) -> Option<Waker> {
+      let mut slab = self.waiters.lock().unwrap_or_else(PoisonError::into_inner);
+      slab.remove(idx, epoch)
+    }
+
+    /// Drains all parked waiters when the latch transitions from idle.
+    pub(super) fn drain_waiters(&self) -> Vec<Waker> {
+      let mut slab = self.waiters.lock().unwrap_or_else(PoisonError::into_inner);
+      if slab.slot_li.is_empty() {
+        return Vec::new();
+      }
+      let mut out = Vec::new();
+      slab.drain_into(&mut out);
+      out
+    }
+
+    /// Registers or refreshes `waker` while holding the waiter lock, re-checking
+    /// `raw` under the lock so a concurrent `set()` can never miss a registration.
+    pub(super) fn poll_waiter(
+      &self,
+      slot: &mut Option<(usize, u64)>,
+      waker: &Waker,
+    ) -> (bool, Option<Waker>) {
+      let mut slab = self.waiters.lock().unwrap_or_else(PoisonError::into_inner);
+      if self.raw.load(Ordering::Acquire) != FLAG_IDLE {
+        let stale = slot.take().and_then(|(idx, epoch)| slab.remove(idx, epoch));
+        return (true, stale);
+      }
+      if let Some((idx, epoch)) = *slot {
+        match slab.refresh(idx, epoch, waker) {
+          Ok(stale) => (false, stale),
+          Err(()) => {
+            *slot = None;
+            (true, None)
+          }
+        }
+      } else {
+        *slot = Some(slab.insert(waker.clone()));
+        (false, None)
+      }
+    }
+  }
+
+  impl Debug for FlagInner {
+    fn fmt(&self, f: &mut Formatter<'_>) -> FmtResult {
+      f.debug_struct("FlagInner")
+        .field("raw", &self.raw.load(Ordering::Relaxed))
+        .finish()
+    }
+  }
+
+  /// Shared handle type stored by [`super::ShutdownFlag`].
+  pub(super) type SharedFlag = Arc<FlagInner>;
+  /// Shared reload counter stored by [`super::ReloadFlag`].
+  pub(super) type SharedReload = Arc<AtomicU64>;
+}
+
+use wait_inner::{FlagInner, SharedFlag, SharedReload};
 
 /// Latch value that records `kind`.
 #[inline]
@@ -53,40 +248,54 @@ const fn decode(raw: u8) -> Option<SignalKind> {
 /// Lock-free shutdown latch shared by the signal watch and its pollers.
 ///
 /// Cloning is cheap and every clone observes the same latch, so a worker
-/// thread can poll [`Self::hit`] while the executor keeps the watch task armed.
-#[derive(Debug, Clone, Default)]
+/// thread can poll [`Self::hit`] or await [`Self::wait`] while the executor
+/// keeps the watch task armed or another thread calls [`Self::set`].
+#[derive(Debug, Clone)]
 pub struct ShutdownFlag {
-  /// Encoded latch state.
-  #[expect(
-    clippy::disallowed_types,
-    reason = "the lock-free latch is polled from another thread"
-  )]
-  raw: Arc<AtomicU8>,
+  /// Encoded latch state and cross-thread waiter list.
+  inner: SharedFlag,
+}
+
+impl Default for ShutdownFlag {
+  #[inline]
+  fn default() -> Self {
+    Self::new()
+  }
 }
 
 impl ShutdownFlag {
   /// Creates a latch that no signal has set yet.
   #[inline]
-  #[expect(
-    clippy::disallowed_types,
-    reason = "the lock-free latch is polled from another thread"
-  )]
   pub fn new() -> Self {
     Self {
-      raw: Arc::new(AtomicU8::new(FLAG_IDLE)),
+      inner: FlagInner::new_shared(),
     }
   }
 
   /// Whether a signal or a manual request already set the latch.
   #[inline]
   pub fn hit(&self) -> bool {
-    self.raw.load(Ordering::Acquire) != FLAG_IDLE
+    self.inner.raw.load(Ordering::Acquire) != FLAG_IDLE
   }
 
   /// Kind that set the latch, or `None` when it is idle or manually set.
   #[inline]
   pub fn kind(&self) -> Option<SignalKind> {
-    decode(self.raw.load(Ordering::Acquire))
+    decode(self.inner.raw.load(Ordering::Acquire))
+  }
+
+  /// Returns a future that resolves once this latch is set.
+  ///
+  /// When [`Self::hit`] is already true, the first poll completes immediately
+  /// without locking. Otherwise the waiter parks until [`Self::set`],
+  /// [`Self::set_kind`], or an armed signal watch transitions the latch from
+  /// idle, waking across threads with zero timer polling.
+  #[inline]
+  pub fn wait(&self) -> ShutdownWait<'_> {
+    ShutdownWait {
+      flag: self,
+      slot: None,
+    }
   }
 
   /// Sets the latch manually, without recording a signal kind.
@@ -112,23 +321,32 @@ impl ShutdownFlag {
   /// Clears the latch.
   #[inline]
   pub fn reset(&self) {
-    self.raw.store(FLAG_IDLE, Ordering::Release);
+    self.inner.raw.store(FLAG_IDLE, Ordering::Release);
   }
 
-  /// Stores `val` when the latch is still idle.
+  /// Stores `val` when the latch is still idle, waking all parked waiters on
+  /// the `FLAG_IDLE -> val` transition.
   ///
   /// The loop only spins when a concurrent [`Self::reset`] put the latch back to
   /// idle between the load and the compare-exchange; a latch that already holds
   /// a cause is never overwritten.
   #[inline]
   fn record(&self, val: u8) {
-    let mut cur = self.raw.load(Ordering::Acquire);
+    let mut cur = self.inner.raw.load(Ordering::Acquire);
     while cur == FLAG_IDLE {
-      match self
-        .raw
-        .compare_exchange_weak(FLAG_IDLE, val, Ordering::AcqRel, Ordering::Acquire)
-      {
-        Ok(_) => return,
+      match self.inner.raw.compare_exchange_weak(
+        FLAG_IDLE,
+        val,
+        Ordering::AcqRel,
+        Ordering::Acquire,
+      ) {
+        Ok(_) => {
+          let waker_li = self.inner.drain_waiters();
+          for waker in waker_li {
+            waker.wake();
+          }
+          return;
+        }
         Err(seen) => cur = seen,
       }
     }
@@ -160,6 +378,43 @@ impl ShutdownFlag {
   }
 }
 
+/// Future returned by [`ShutdownFlag::wait`].
+#[must_use = "futures do nothing unless you `.await` or poll them"]
+pub struct ShutdownWait<'a> {
+  flag: &'a ShutdownFlag,
+  slot: Option<(usize, u64)>,
+}
+
+impl Future for ShutdownWait<'_> {
+  type Output = ();
+
+  fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
+    if self.flag.hit() {
+      if let Some((idx, epoch)) = self.slot.take() {
+        let stale = self.flag.inner.remove_waiter(idx, epoch);
+        drop(stale);
+      }
+      return Poll::Ready(());
+    }
+    let (ready, stale) = self.flag.inner.poll_waiter(&mut self.slot, cx.waker());
+    drop(stale);
+    if ready {
+      Poll::Ready(())
+    } else {
+      Poll::Pending
+    }
+  }
+}
+
+impl Drop for ShutdownWait<'_> {
+  fn drop(&mut self) {
+    if let Some((idx, epoch)) = self.slot.take() {
+      let stale = self.flag.inner.remove_waiter(idx, epoch);
+      drop(stale);
+    }
+  }
+}
+
 /// Lock-free reload generation shared by the signal watch and its pollers.
 ///
 /// Every reload delivery bumps a monotonic epoch. A poller keeps its own
@@ -169,11 +424,7 @@ impl ShutdownFlag {
 #[derive(Debug, Clone, Default)]
 pub struct ReloadFlag {
   /// Monotonic generation, advanced by [`Self::trigger`].
-  #[expect(
-    clippy::disallowed_types,
-    reason = "the reload generation is polled from another thread"
-  )]
-  epoch: Arc<AtomicU64>,
+  epoch: SharedReload,
 }
 
 impl ReloadFlag {
