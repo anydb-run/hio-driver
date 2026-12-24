@@ -49,7 +49,7 @@ pub trait StreamVecHost: ReactorHost {
 /// Binds `sock` to `addr`.
 pub fn tcp_bind<H: ReactorHost>(driver: &H, sock: &Sock<H>, addr: SocketAddr) -> IoResult<()> {
   let fd = sock_target(driver, sock)?;
-  let sa = SockAddrBuf::from_addr(addr);
+  let sa = SockAddrBuf::from_addr_for(addr, sock.is_dual_stack_v6());
   // SAFETY: `sa` owns the address bytes and reports their exact length, and
   // `fd` is a live socket descriptor this loop owns.
   let res = unsafe { bind(fd, sa.as_ptr(), sa.addr_len()) };
@@ -98,6 +98,7 @@ pub fn tcp_accept_unbound<'a, H: ReactorHost>(
   listener: &'a Sock<H>,
 ) -> impl Future<Output = IoResult<(UnboundSock, SocketAddr)>> + use<'a, H> {
   let domain = listener.domain();
+  let dual_stack_v6 = listener.is_dual_stack_v6();
   async move {
     let (client_fd, addr) = stream_accept_fd(driver, listener, |fd| {
       let mut addr = SockAddrBuf::uninit();
@@ -109,7 +110,7 @@ pub fn tcp_accept_unbound<'a, H: ReactorHost>(
     })
     .await?;
     let peer = addr.to_addr()?;
-    let unbound = UnboundSock::from_raw(client_fd, domain, SockType::Stream);
+    let unbound = UnboundSock::from_raw_with(client_fd, domain, SockType::Stream, dual_stack_v6);
     Ok((unbound, peer))
   }
 }
@@ -121,7 +122,7 @@ pub fn tcp_connect<'a, H: ReactorHost>(
   addr: SocketAddr,
 ) -> impl Future<Output = IoResult<()>> + use<'a, H> {
   let target = sock_target(driver, sock);
-  let ep = SockAddrBuf::from_addr(addr);
+  let ep = SockAddrBuf::from_addr_for(addr, sock.is_dual_stack_v6());
   async move {
     let fd = target?;
     match retry_eintr(|| {

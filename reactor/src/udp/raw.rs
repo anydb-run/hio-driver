@@ -110,6 +110,7 @@ pub(super) fn send_to_raw<H: ReactorHost>(
   src: *const u8,
   len: usize,
   addr: SocketAddr,
+  dual_stack_v6: bool,
 ) -> Option<IoResult<usize>> {
   if let Some(peer) = peer {
     return if same_sock_addr(peer, addr) {
@@ -118,7 +119,7 @@ pub(super) fn send_to_raw<H: ReactorHost>(
       Some(Err(IoError::from(io::Error::from_raw_os_error(EISCONN))))
     };
   }
-  let sa = SockAddrBuf::from_addr(addr);
+  let sa = SockAddrBuf::from_addr_for(addr, dual_stack_v6);
   match retry_eintr_size(|| {
     // SAFETY: `src` names `len` readable bytes owned by the caller, `sa` owns the
     // destination bytes with their exact length, and `fd` is a live socket.
@@ -203,6 +204,7 @@ pub(super) fn send_gso_seg_raw<H: ReactorHost + UdpBatchHost>(
   seg_size: u16,
 ) -> Option<IoResult<usize>> {
   let peer = sock.cached_peer();
+  let dual_stack_v6 = sock.is_dual_stack_v6();
   let max_payload = max_gso_payload(addr);
   let max_cnt = seg_li.len().min(BATCH_MAX);
   let cnt = gso_fit_cnt(&seg_li[..max_cnt], max_payload);
@@ -210,13 +212,20 @@ pub(super) fn send_gso_seg_raw<H: ReactorHost + UdpBatchHost>(
     return if cnt == 0 {
       Some(Ok(0))
     } else {
-      send_to_raw::<H>(fd, peer, seg_li[0].as_ptr(), seg_li[0].len(), addr)
+      send_to_raw::<H>(
+        fd,
+        peer,
+        seg_li[0].as_ptr(),
+        seg_li[0].len(),
+        addr,
+        dual_stack_v6,
+      )
     };
   }
   if let Err(err) = check_dest(peer, &[addr]) {
     return Some(Err(err));
   }
-  let sa = SockAddrBuf::from_addr(addr);
+  let sa = SockAddrBuf::from_addr_for(addr, dual_stack_v6);
   let mut iov_li = [const { MaybeUninit::<iovec>::uninit() }; BATCH_MAX];
   for (slot, seg) in iov_li.iter_mut().zip(seg_li).take(cnt) {
     slot.write(iovec {
@@ -248,7 +257,7 @@ pub(super) fn send_gso_seg_raw<H: ReactorHost + UdpBatchHost>(
     Err(err) if would_block(&err) => None,
     Err(err) if is_gso_err(&err) => {
       sock.ready().gso_aux.disable_gso();
-      send_gso_raw::<H>(fd, peer, seg_li, addr, seg_size)
+      send_gso_raw::<H>(fd, peer, seg_li, addr, seg_size, dual_stack_v6)
     }
     Err(err) => Some(Err(err)),
   }
@@ -261,6 +270,7 @@ pub(super) fn send_gso_raw<H: ReactorHost + UdpBatchHost>(
   seg_li: &[&[u8]],
   addr: SocketAddr,
   seg_size: u16,
+  dual_stack_v6: bool,
 ) -> Option<IoResult<usize>> {
   if seg_size == 0 {
     return Some(Err(IoError::invalid_input(TXT_SEG_ZERO)));
@@ -276,7 +286,9 @@ pub(super) fn send_gso_raw<H: ReactorHost + UdpBatchHost>(
   let mut iov_li = [const { MaybeUninit::<iovec>::uninit() }; BATCH_MAX];
   // `check_dest` above passed, so a cached peer equals `addr` here and the
   // headers go out without an address.
-  let sa = peer.is_none().then(|| SockAddrBuf::from_addr(addr));
+  let sa = peer
+    .is_none()
+    .then(|| SockAddrBuf::from_addr_for(addr, dual_stack_v6));
   for ((hdr, iov), seg) in hdr_li
     .iter_mut()
     .zip(iov_li.iter_mut())

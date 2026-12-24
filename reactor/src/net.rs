@@ -33,7 +33,10 @@ use hio_posix::net::enable_dgram_ecn;
 use hio_posix::net::take_sock_error;
 use hio_posix::{
   err::last_os_err,
-  net::{apply_sock_cfg, apply_sock_cfg_best_effort, configure_fd, opt_int, sock_domain},
+  net::{
+    apply_sock_cfg, apply_sock_cfg_best_effort, configure_fd, is_dual_stack_v6, opt_int,
+    sock_cfg_dual_stack_v6, sock_domain,
+  },
   net_ext::sock_peer,
 };
 #[cfg(any(feature = "tcp", feature = "uds"))]
@@ -63,6 +66,8 @@ pub struct UnboundSock {
   domain: Domain,
   /// Transport kind the descriptor was opened with.
   sock_type: SockType,
+  /// Whether this is an `AF_INET6` socket operating in dual-stack mode.
+  dual_stack_v6: bool,
 }
 
 impl UnboundSock {
@@ -70,10 +75,28 @@ impl UnboundSock {
   /// loop owns it.
   #[inline]
   pub fn from_raw(fd: OwnedFd, domain: Domain, sock_type: SockType) -> Self {
+    let dual_stack_v6 = is_dual_stack_v6(fd.as_raw_fd(), domain);
     Self {
       fd,
       domain,
       sock_type,
+      dual_stack_v6,
+    }
+  }
+
+  /// Wraps a descriptor whose dual-stack IPv6 state is already known.
+  #[inline]
+  pub(crate) fn from_raw_with(
+    fd: OwnedFd,
+    domain: Domain,
+    sock_type: SockType,
+    dual_stack_v6: bool,
+  ) -> Self {
+    Self {
+      fd,
+      domain,
+      sock_type,
+      dual_stack_v6,
     }
   }
 
@@ -87,6 +110,12 @@ impl UnboundSock {
   #[inline]
   pub fn sock_type(&self) -> SockType {
     self.sock_type
+  }
+
+  /// Whether this socket is dual-stack IPv6 (`IPV6_V6ONLY == 0`).
+  #[inline]
+  pub fn is_dual_stack_v6(&self) -> bool {
+    self.dual_stack_v6
   }
 }
 
@@ -135,6 +164,12 @@ impl<H: ReactorHost> Sock<H> {
   #[inline]
   pub fn sock_type(&self) -> SockType {
     self.ready.sock_type()
+  }
+
+  /// Whether this socket is dual-stack IPv6 (`IPV6_V6ONLY == 0`).
+  #[inline]
+  pub fn is_dual_stack_v6(&self) -> bool {
+    self.ready.is_dual_stack_v6()
   }
 
   /// Readiness state shared by both sides of this socket.
@@ -391,10 +426,12 @@ pub fn sock_open(domain: Domain, ty: SockType, cfg: &SockCfg) -> IoResult<Unboun
   if ty == SockType::Dgram {
     enable_dgram_ecn(fd.as_raw_fd(), domain);
   }
+  let dual_stack_v6 = sock_cfg_dual_stack_v6(fd.as_raw_fd(), domain, cfg);
   Ok(UnboundSock {
     fd,
     domain,
     sock_type: ty,
+    dual_stack_v6,
   })
 }
 
@@ -404,8 +441,10 @@ pub fn sock_adopt<H: ReactorHost>(driver: &H, unbound: UnboundSock) -> IoResult<
     fd,
     domain,
     sock_type,
+    dual_stack_v6,
   } = unbound;
   let ready = Rc::new(SockReady::new(fd, domain, sock_type));
+  ready.set_dual_stack_v6(dual_stack_v6);
   let raw_fd = ready.raw_fd();
   // A datagram socket adopted from another owner may already be connected, so
   // the peer is read once here instead of on every send.
@@ -460,14 +499,7 @@ fn adopt_std_fd<H: ReactorHost>(driver: &H, fd: OwnedFd, sock_type: SockType) ->
   if sock_type == SockType::Dgram {
     enable_dgram_ecn(fd.as_raw_fd(), domain);
   }
-  sock_adopt(
-    driver,
-    UnboundSock {
-      fd,
-      domain,
-      sock_type,
-    },
-  )
+  sock_adopt(driver, UnboundSock::from_raw(fd, domain, sock_type))
 }
 
 /// Adopts a standard TCP stream into `driver`.
@@ -499,14 +531,7 @@ pub fn sock_from_std_udp_with_cfg<H: ReactorHost>(
   let domain = sock_domain(raw_fd)?;
   configure_fd(raw_fd)?;
   apply_sock_cfg_best_effort(raw_fd, domain, SockType::Dgram, cfg);
-  sock_adopt(
-    driver,
-    UnboundSock {
-      fd,
-      domain,
-      sock_type: SockType::Dgram,
-    },
-  )
+  sock_adopt(driver, UnboundSock::from_raw(fd, domain, SockType::Dgram))
 }
 
 /// Resolves the descriptor a socket operation addresses.
@@ -755,191 +780,4 @@ pub fn stream_shutdown<'a, H: ReactorHost>(
     let res = unsafe { shutdown(fd, how) };
     if res < 0 { Err(last_os_err()) } else { Ok(()) }
   }
-}
-
-/// Implements the public handle methods and the socket hand-off contracts for
-/// one readiness-backend driver.
-///
-/// Both readiness backends wrap the shared handle in the same public shape and
-/// forward the same adoption calls, so one declarative expansion declares the
-/// wrapper accessors and the [`hio_trait::NetDriver`] and
-/// [`hio_trait::NetStdDriver`] contracts. Descriptor tuning stays a backend
-/// choice through [`ReactorHost::tune_adopted`], which runs before every handle
-/// is adopted and defaults to a no-op.
-///
-/// `$sock` and `$unbound` must be tuple newtypes carrying one shared reactor
-/// handle in field `0`, and `$unbound` is also used as its constructor. The pool
-/// and buffer types are passed explicitly so the expansion names the backend's
-/// own aliases instead of reaching into this crate's dependencies.
-#[macro_export]
-macro_rules! net_driver_impl {
-  ($driver:ty, $sock:path, $unbound:path, $buf_pool:path, $managed_buf:path) => {
-    impl $unbound {
-      /// Wraps a raw descriptor before any loop adopts it.
-      #[inline]
-      pub fn from_raw(
-        fd: ::std::os::fd::OwnedFd,
-        domain: ::hio_trait::Domain,
-        ty: ::hio_trait::SockType,
-      ) -> Self {
-        Self($crate::UnboundSock::from_raw(fd, domain, ty))
-      }
-
-      /// Address family of this socket.
-      #[inline]
-      pub fn domain(&self) -> ::hio_trait::Domain {
-        self.0.domain()
-      }
-
-      /// Transport kind of this socket.
-      #[inline]
-      pub fn sock_type(&self) -> ::hio_trait::SockType {
-        self.0.sock_type()
-      }
-    }
-
-    impl ::std::os::fd::AsRawFd for $unbound {
-      #[inline]
-      fn as_raw_fd(&self) -> ::std::os::fd::RawFd {
-        self.0.as_raw_fd()
-      }
-    }
-
-    impl ::std::os::fd::AsFd for $unbound {
-      #[inline]
-      fn as_fd(&self) -> ::std::os::fd::BorrowedFd<'_> {
-        self.0.as_fd()
-      }
-    }
-
-    impl $sock {
-      /// Raw descriptor, or `-1` once a close took ownership.
-      #[inline]
-      pub fn raw_fd(&self) -> ::std::os::fd::RawFd {
-        self.0.raw_fd()
-      }
-
-      /// Address family of this socket.
-      #[inline]
-      pub fn domain(&self) -> ::hio_trait::Domain {
-        self.0.domain()
-      }
-
-      /// Transport kind of this socket.
-      #[inline]
-      pub fn sock_type(&self) -> ::hio_trait::SockType {
-        self.0.sock_type()
-      }
-
-      /// Clears cached read readiness and reports whether any read bit was set.
-      #[inline]
-      pub fn clear_read_ready(&self) -> bool {
-        self.0.clear_read_ready()
-      }
-    }
-
-    impl $driver {
-      /// Releases `sock`'s loop registration and yields its descriptor and
-      /// address family without closing it.
-      #[inline]
-      pub fn try_detach_sock(&self, sock: $sock) -> $crate::DetachResult<$sock> {
-        $crate::net::try_detach_sock(self, sock.0).map_err(|(sock, err)| ($sock(sock), err))
-      }
-    }
-
-    impl ::std::os::fd::AsRawFd for $sock {
-      #[inline]
-      fn as_raw_fd(&self) -> ::std::os::fd::RawFd {
-        self.0.as_raw_fd()
-      }
-    }
-
-    impl ::hio_trait::NetDriver for $driver {
-      type UnboundSock = $unbound;
-      type Sock = $sock;
-      type BufPool = $buf_pool;
-      type ManagedBuf = $managed_buf;
-
-      fn sock_open(
-        &self,
-        domain: ::hio_trait::Domain,
-        ty: ::hio_trait::SockType,
-        cfg: &::hio_trait::SockCfg,
-      ) -> ::hio_trait::IoResult<Self::UnboundSock> {
-        $crate::net::sock_open(domain, ty, cfg).map($unbound)
-      }
-
-      fn sock_adopt(&self, unbound: Self::UnboundSock) -> ::hio_trait::IoResult<Self::Sock> {
-        <$driver as $crate::ReactorHost>::tune_adopted(
-          self,
-          ::std::os::fd::AsRawFd::as_raw_fd(&unbound.0),
-        );
-        $crate::net::sock_adopt(self, unbound.0).map($sock)
-      }
-
-      fn buf_pool_new(&self, buf_cap: u16, buf_len: u32) -> ::hio_trait::IoResult<Self::BufPool> {
-        $crate::net::buf_pool_new(self, buf_cap, buf_len)
-      }
-
-      #[inline]
-      fn buf_acquire(&self, pool: &Self::BufPool) -> ::hio_trait::IoResult<Self::ManagedBuf> {
-        pool.acquire()
-      }
-
-      fn sock_close<'a>(
-        &'a self,
-        sock: Self::Sock,
-      ) -> impl ::core::future::Future<Output = ::hio_trait::IoResult<()>> + use<'a> {
-        let result = $crate::net::sock_close(self, sock.0);
-        async move { result }
-      }
-    }
-
-    impl ::hio_trait::NetStdDriver for $driver {
-      fn sock_from_std_tcp(
-        &self,
-        sock: ::std::net::TcpStream,
-      ) -> ::hio_trait::IoResult<Self::Sock> {
-        <$driver as $crate::ReactorHost>::tune_adopted(
-          self,
-          ::std::os::fd::AsRawFd::as_raw_fd(&sock),
-        );
-        $crate::net::sock_from_std_tcp(self, sock).map($sock)
-      }
-
-      fn sock_from_std_tcp_listener(
-        &self,
-        sock: ::std::net::TcpListener,
-      ) -> ::hio_trait::IoResult<Self::Sock> {
-        <$driver as $crate::ReactorHost>::tune_adopted(
-          self,
-          ::std::os::fd::AsRawFd::as_raw_fd(&sock),
-        );
-        $crate::net::sock_from_std_tcp_listener(self, sock).map($sock)
-      }
-
-      fn sock_from_std_udp(
-        &self,
-        sock: ::std::net::UdpSocket,
-      ) -> ::hio_trait::IoResult<Self::Sock> {
-        <$driver as $crate::ReactorHost>::tune_adopted(
-          self,
-          ::std::os::fd::AsRawFd::as_raw_fd(&sock),
-        );
-        $crate::net::sock_from_std_udp(self, sock).map($sock)
-      }
-
-      fn sock_from_std_udp_with_cfg(
-        &self,
-        sock: ::std::net::UdpSocket,
-        cfg: &::hio_trait::SockCfg,
-      ) -> ::hio_trait::IoResult<Self::Sock> {
-        <$driver as $crate::ReactorHost>::tune_adopted(
-          self,
-          ::std::os::fd::AsRawFd::as_raw_fd(&sock),
-        );
-        $crate::net::sock_from_std_udp_with_cfg(self, sock, cfg).map($sock)
-      }
-    }
-  };
 }

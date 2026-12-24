@@ -104,6 +104,7 @@ pub(super) fn send_batch_raw<H: ReactorHost + UdpBatchHost>(
   peer: Option<SocketAddr>,
   pkt_li: &[IoSliceRaw],
   addr_li: &[SocketAddr],
+  dual_stack_v6: bool,
 ) -> Option<IoResult<usize>> {
   let cnt = match batch_send_cnt(pkt_li.len(), addr_li.len(), BATCH_MAX) {
     Ok(cnt) => cnt,
@@ -131,7 +132,7 @@ pub(super) fn send_batch_raw<H: ReactorHost + UdpBatchHost>(
     let sa = if connected {
       None
     } else {
-      let sa = sa_li[0].write(SockAddrBuf::from_addr(addr_li[0]));
+      let sa = sa_li[0].write(SockAddrBuf::from_addr_for(addr_li[0], dual_stack_v6));
       Some(&*sa)
     };
     for ((hdr, iov), pkt) in hdr_li
@@ -153,7 +154,7 @@ pub(super) fn send_batch_raw<H: ReactorHost + UdpBatchHost>(
       let sa = if connected {
         None
       } else {
-        let sa = sa_slot.write(SockAddrBuf::from_addr(addr));
+        let sa = sa_slot.write(SockAddrBuf::from_addr_for(addr, dual_stack_v6));
         Some(&*sa)
       };
       fill_send_msg_x(hdr, iov, pkt, sa);

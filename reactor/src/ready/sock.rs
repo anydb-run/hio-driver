@@ -45,6 +45,8 @@ pub struct SockReady {
   domain: Domain,
   /// Transport kind the socket was opened with.
   sock_type: SockType,
+  /// Whether this is an `AF_INET6` socket operating in dual-stack mode.
+  dual_stack_v6: Cell<bool>,
   /// Loop key of this socket, used to modify its interest.
   pub(crate) key: Cell<ReadyKey>,
   /// Set once the kernel accepted the registration of this socket.
@@ -96,6 +98,7 @@ impl SockReady {
       owned_fd: Cell::new(owned_fd),
       domain,
       sock_type,
+      dual_stack_v6: Cell::new(false),
       key: Cell::new(ReadyKey::new(0, 0)),
       registered: Cell::new(false),
       wr_armed: Cell::new(false),
@@ -171,6 +174,18 @@ impl SockReady {
   #[inline]
   pub fn sock_type(&self) -> SockType {
     self.sock_type
+  }
+
+  /// Whether this socket is dual-stack IPv6 (`IPV6_V6ONLY == 0`).
+  #[inline]
+  pub fn is_dual_stack_v6(&self) -> bool {
+    self.dual_stack_v6.get()
+  }
+
+  /// Records whether this socket is dual-stack IPv6 (`IPV6_V6ONLY == 0`).
+  #[inline]
+  pub fn set_dual_stack_v6(&self, dual_stack_v6: bool) {
+    self.dual_stack_v6.set(dual_stack_v6);
   }
 
   /// Whether segmentation offload was disabled or left stuck for this socket.

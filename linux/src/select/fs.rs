@@ -2,6 +2,7 @@
 
 use std::{
   future::Future,
+  io::{Error as StdIoError, ErrorKind as StdErrorKind},
   mem::MaybeUninit,
   os::fd::{AsRawFd, RawFd},
 };
@@ -163,7 +164,7 @@ impl LinuxDriver {
       // SAFETY: `fd` is a live block-device descriptor and `size` is a writable `u64`.
       let rc = unsafe { libc::ioctl(fd, BLKGETSIZE64, &raw mut size) };
       if rc < 0 {
-        return Err(std::io::Error::last_os_error().into());
+        return Err(StdIoError::last_os_error().into());
       }
       return Ok(size);
     }
@@ -184,7 +185,7 @@ impl LinuxDriver {
       // SAFETY: `fd` is a live block-device descriptor and `ssz` is a writable `c_int`.
       let rc = unsafe { libc::ioctl(fd, BLKSSZGET, &raw mut ssz) };
       if rc < 0 {
-        return Err(std::io::Error::last_os_error().into());
+        return Err(StdIoError::last_os_error().into());
       }
       let val = u32::try_from(ssz).map_err(|_| IoError::new(ErrorKind::InvalidData))?;
       if val == 0 || !val.is_power_of_two() {
@@ -221,8 +222,8 @@ impl LinuxDriver {
         if rc == 0 {
           return Ok(());
         }
-        let err = std::io::Error::last_os_error();
-        if err.kind() == std::io::ErrorKind::Interrupted {
+        let err = StdIoError::last_os_error();
+        if err.kind() == StdErrorKind::Interrupted {
           continue;
         }
         if matches!(
@@ -252,8 +253,8 @@ impl LinuxDriver {
         if rc == 0 {
           return Ok(());
         }
-        let err = std::io::Error::last_os_error();
-        if err.kind() == std::io::ErrorKind::Interrupted {
+        let err = StdIoError::last_os_error();
+        if err.kind() == StdErrorKind::Interrupted {
           continue;
         }
         if matches!(err.raw_os_error(), Some(libc::EOPNOTSUPP | libc::ENOSYS)) {
@@ -292,8 +293,8 @@ fn fstat_raw(fd: RawFd) -> IoResult<libc::stat> {
       // SAFETY: `fstat` succeeded and initialized `st`.
       return Ok(unsafe { st.assume_init() });
     }
-    let err = std::io::Error::last_os_error();
-    if err.kind() != std::io::ErrorKind::Interrupted {
+    let err = StdIoError::last_os_error();
+    if err.kind() != StdErrorKind::Interrupted {
       return Err(err.into());
     }
   }

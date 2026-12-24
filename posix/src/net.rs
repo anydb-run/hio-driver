@@ -10,7 +10,7 @@ use std::mem::align_of;
 use std::{
   io,
   mem::{MaybeUninit, offset_of, size_of, zeroed},
-  net::{Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV6},
+  net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6},
   os::fd::RawFd,
   ptr::{from_ref, write_bytes},
 };
@@ -140,6 +140,24 @@ impl SockAddrBuf {
     self.len = len as socklen_t;
   }
 
+  /// Maps an IPv4 address to its IPv4-mapped IPv6 form when `dual_stack_v6` is true.
+  #[inline]
+  pub fn map_addr_for(addr: SocketAddr, dual_stack_v6: bool) -> SocketAddr {
+    match addr {
+      SocketAddr::V4(v4) if dual_stack_v6 => {
+        SocketAddr::V6(SocketAddrV6::new(v4.ip().to_ipv6_mapped(), v4.port(), 0, 0))
+      }
+      other => other,
+    }
+  }
+
+  /// Overwrites the active variant bytes of this buffer for `addr`, encoding an
+  /// IPv4 address as `::ffff:a.b.c.d` when `dual_stack_v6` is enabled.
+  #[inline]
+  pub fn write_addr_for(&mut self, addr: SocketAddr, dual_stack_v6: bool) {
+    self.write_addr(Self::map_addr_for(addr, dual_stack_v6));
+  }
+
   /// Buffer holding the platform encoding of `addr`.
   pub fn from_addr(addr: SocketAddr) -> Self {
     let mut out = Self {
@@ -148,6 +166,13 @@ impl SockAddrBuf {
     };
     out.write_addr(addr);
     out
+  }
+
+  /// Buffer holding the platform encoding of `addr`, mapping IPv4 destinations
+  /// to `::ffff:a.b.c.d` when `dual_stack_v6` is enabled.
+  #[inline]
+  pub fn from_addr_for(addr: SocketAddr, dual_stack_v6: bool) -> Self {
+    Self::from_addr(Self::map_addr_for(addr, dual_stack_v6))
   }
 
   /// Read-only view of the address for the kernel.
@@ -241,12 +266,16 @@ impl SockAddrBuf {
         // for one.
         let sin6 = unsafe { &*base.cast::<sockaddr_in6>() };
         let ip = Ipv6Addr::from(sin6.sin6_addr.s6_addr);
-        Ok(SocketAddr::V6(SocketAddrV6::new(
-          ip,
-          u16::from_be(sin6.sin6_port),
-          sin6.sin6_flowinfo,
-          sin6.sin6_scope_id,
-        )))
+        let port = u16::from_be(sin6.sin6_port);
+        match ip.to_canonical() {
+          IpAddr::V4(v4) => Ok(SocketAddr::V4(SocketAddrV4::new(v4, port))),
+          IpAddr::V6(v6) => Ok(SocketAddr::V6(SocketAddrV6::new(
+            v6,
+            port,
+            sin6.sin6_flowinfo,
+            sin6.sin6_scope_id,
+          ))),
+        }
       }
       _ => Err(IoError::from(io::Error::new(
         io::ErrorKind::Unsupported,
@@ -600,7 +629,14 @@ fn apply_sock_cfg_with(
   if cfg.freebind {
     let res = match domain {
       Domain::V4 => set_sock_opt_int(fd, IPPROTO_IP, libc::IP_FREEBIND, 1),
-      Domain::V6 => set_sock_opt_int(fd, IPPROTO_IPV6, libc::IPV6_FREEBIND, 1),
+      Domain::V6 => {
+        let res = set_sock_opt_int(fd, IPPROTO_IPV6, libc::IPV6_FREEBIND, 1);
+        if res.is_ok() && cfg.v6_only != Some(true) {
+          // Best-effort mirror for dual-stack IPv4-mapped binds on older kernels.
+          let _ = set_sock_opt_int(fd, IPPROTO_IP, libc::IP_FREEBIND, 1);
+        }
+        res
+      }
     };
     opt_step(res, best_effort)?;
   }
@@ -635,10 +671,28 @@ fn apply_sock_cfg_with(
   if cfg.dont_frag && ty == SockType::Dgram {
     // A v6 socket stays dual-stack unless `v6_only` is explicitly requested, so
     // it also needs the v4 option for the datagrams it sends over IPv4.
-    let dual_stack = domain == Domain::V6 && cfg.v6_only != Some(true);
+    let dual_stack = sock_cfg_dual_stack_v6(fd, domain, cfg);
     apply_dont_frag(fd, domain, dual_stack);
   }
   Ok(())
+}
+
+/// Reports whether `fd` is an IPv6 socket operating in dual-stack mode (`IPV6_V6ONLY == 0`).
+#[inline]
+pub fn is_dual_stack_v6(fd: RawFd, domain: Domain) -> bool {
+  domain == Domain::V6 && get_sock_opt_int(fd, IPPROTO_IPV6, IPV6_V6ONLY).is_ok_and(|val| val == 0)
+}
+
+/// Resolves whether `fd` is dual-stack IPv6 after applying `cfg`.
+#[inline]
+pub fn sock_cfg_dual_stack_v6(fd: RawFd, domain: Domain, cfg: &SockCfg) -> bool {
+  if domain != Domain::V6 {
+    return false;
+  }
+  match cfg.v6_only {
+    Some(only) => !only,
+    None => is_dual_stack_v6(fd, domain),
+  }
 }
 
 /// Applies every option of `cfg` to a freshly opened descriptor.

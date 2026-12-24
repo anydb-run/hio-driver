@@ -270,7 +270,7 @@ pub fn udp_send_vec_to<'a, H: ReactorHost, B: IoVecBuf>(
     let (raw, wrote) = buf.into_raw_vec(dst);
     // SAFETY: `raw` is the token of the matching `into_raw_vec` call and is un-restored.
     let guard = unsafe { VecRawGuard::<B>::new(raw) };
-    let sa = SockAddrBuf::from_addr(addr);
+    let sa = SockAddrBuf::from_addr_for(addr, sock.is_dual_stack_v6());
     // SAFETY: `msghdr` is a plain C structure that is valid when zeroed, and
     // every field the kernel reads is assigned below.
     let mut msg: msghdr = unsafe { zeroed() };

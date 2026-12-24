@@ -15,6 +15,7 @@ use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
 use hio_trait::UdpPktMeta;
 
 mod batch;
+mod driver_macro;
 mod entry;
 mod msg;
 mod raw;
