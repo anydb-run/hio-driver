@@ -1,18 +1,21 @@
 //! Unit tests of the `InotifyMux` waker lifecycle.
 
 use std::{
+  borrow::Cow,
   cell::{Cell, RefCell},
   env, fs,
   future::Future,
   path::{Path, PathBuf},
   pin::{Pin, pin},
   process, ptr,
+  rc::Rc,
   task::{Context, Poll, RawWaker, RawWakerVTable, Waker},
 };
 
+use hio_trait::{DirEvent, DirEventKind, IoResult, PathOwned, PathView, WatchFilter};
 use libc::{IN_CREATE, IN_Q_OVERFLOW};
 
-use super::*;
+use super::{dir::*, mux::*, parse::*};
 
 /// Scratch directory created for one watch and removed when the test returns.
 struct TempDir(PathBuf);
@@ -1299,4 +1302,74 @@ fn shared_capacity_is_released_when_a_watch_closes() {
   assert_eq!(out[0].kind, DirEventKind::Overflow);
   drop(watch_li);
   assert_eq!(mux.state.borrow().queued, 0);
+}
+
+#[test]
+fn shared_wd_swap_remove_preserves_wd_pos_and_routes_until_last_close() {
+  let mux = Rc::new(InotifyMux::open().expect("open mux"));
+  let dir = TempDir::new("swap-remove-wd");
+  let mut watch_li: Vec<_> = (0..8)
+    .map(|_| mux.add_watch(dir.view(), WatchFilter::ALL).expect("watch"))
+    .collect();
+  let wd = mux
+    .state
+    .borrow()
+    .watch_of
+    .get(&watch_li[0].id)
+    .expect("first entry")
+    .wd;
+
+  let assert_wd_invariants = |expected_len: usize| {
+    let state = mux.state.borrow();
+    if expected_len == 0 {
+      assert!(!state.wd_li.contains_key(&wd));
+      assert!(state.watch_of.is_empty());
+      return;
+    }
+    let id_li = state.wd_li.get(&wd).expect("wd routing list");
+    assert_eq!(id_li.len(), expected_len);
+    for (pos, &id) in id_li.iter().enumerate() {
+      let entry = state.watch_of.get(&id).expect("watch entry");
+      assert_eq!(entry.wd, wd);
+      assert_eq!(entry.wd_pos, pos);
+    }
+  };
+
+  assert_wd_invariants(8);
+
+  // Close from front, middle, and back to exercise swap_remove with and without moves.
+  watch_li.remove(0).close();
+  assert_wd_invariants(7);
+  watch_li.remove(2).close();
+  assert_wd_invariants(6);
+  watch_li.pop().expect("last").close();
+  assert_wd_invariants(5);
+
+  // Remaining siblings on the same wd must continue receiving events.
+  let child = dir.child();
+  fs::write(&child, b"ok").expect("create child file");
+  let mut out = Vec::new();
+  watch_li[0]
+    .pump_and_drain(&mut out)
+    .expect("drain survivor");
+  assert!(
+    out.iter().any(|ev| ev.kind == DirEventKind::Create),
+    "surviving sibling must still receive events after partial close"
+  );
+  for watch in &watch_li[1..] {
+    let mut sibling_out = Vec::new();
+    watch
+      .drain_queued_li(&mut sibling_out)
+      .expect("drain remaining sibling");
+    assert!(
+      sibling_out.iter().any(|ev| ev.kind == DirEventKind::Create),
+      "all surviving siblings must stay routed"
+    );
+  }
+
+  // Close all remaining watches and verify the wd entry is completely reclaimed.
+  while let Some(w) = watch_li.pop() {
+    w.close();
+  }
+  assert_wd_invariants(0);
 }
