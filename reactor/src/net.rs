@@ -85,6 +85,7 @@ impl UnboundSock {
   }
 
   /// Wraps a descriptor whose dual-stack IPv6 state is already known.
+  #[cfg(feature = "tcp")]
   #[inline]
   pub(crate) fn from_raw_with(
     fd: OwnedFd,

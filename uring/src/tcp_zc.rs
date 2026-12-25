@@ -356,6 +356,11 @@ pub(crate) async fn tcp_send_zc<B: IoBuf>(
       SEND_ZC_STATE.with(|state| state.set(ZC_OFF));
       driver.tcp_send(sock, buf).await
     }
+    (Err(err), buf) if err.raw_os_error() == Some(libc::ENOMEM) => {
+      // Locked-memory quota or pinned-page pressure rejected this zero-copy send;
+      // fall back to plain send for this call without disabling ZC core-wide.
+      driver.tcp_send(sock, buf).await
+    }
     out => out,
   }
 }
