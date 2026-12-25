@@ -327,12 +327,9 @@ impl<H: ReactorHost> Sock<H> {
         // descriptor the kernel never armed.
         self.ready.mark_write_disarmed();
         let mut waker_li = Vec::new();
-        self.ready.note_interest_error(
-          err
-            .raw_os_error()
-            .expect("interest change error carries errno"),
-          &mut waker_li,
-        );
+        self
+          .ready
+          .note_interest_error(err.raw_os_error().unwrap_or(libc::EIO), &mut waker_li);
         // Both parked sides are woken after the readiness borrow ended: a
         // rejected change must not leave either waiter asleep on a socket the
         // kernel never armed, and a waker destructor may re-enter this handle.

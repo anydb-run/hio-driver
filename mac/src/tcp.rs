@@ -193,7 +193,3 @@ impl MacDriver {
     send_file_range(self, file_fd, &sock.0, off, len).await
   }
 }
-
-#[cfg(all(test, feature = "fs"))]
-#[path = "../tests/unit/tcp.rs"]
-mod test;

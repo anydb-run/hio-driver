@@ -44,6 +44,12 @@ pub(crate) trait VecFd: 'static {
 
   /// Releases resources from `raw` while the driver state is borrowed.
   fn release_in(raw: &mut Self::Raw, inner: &mut DriverInner) -> Option<OwnedFd>;
+
+  /// Prepares a vectored write entry for this descriptor kind.
+  fn prep_write(fd: RawFd, iov: *const iovec, iov_cnt: u32, off: u64, user_data: u64) -> Sqe;
+
+  /// Prepares a vectored read entry for this descriptor kind.
+  fn prep_read(fd: RawFd, iov: *const iovec, iov_cnt: u32, off: u64, user_data: u64) -> Sqe;
 }
 
 #[cfg(feature = "tcp")]
@@ -68,6 +74,16 @@ impl VecFd for SockFd {
   fn release_in(raw: &mut SharedFd, inner: &mut DriverInner) -> Option<OwnedFd> {
     raw.take_release_in(inner)
   }
+
+  #[inline]
+  fn prep_write(fd: RawFd, iov: *const iovec, iov_cnt: u32, _off: u64, user_data: u64) -> Sqe {
+    Sqe::prep_writev(fd, iov, iov_cnt, user_data)
+  }
+
+  #[inline]
+  fn prep_read(fd: RawFd, iov: *const iovec, iov_cnt: u32, _off: u64, user_data: u64) -> Sqe {
+    Sqe::prep_readv(fd, iov, iov_cnt, user_data)
+  }
 }
 
 /// Descriptor already owned by a file handle.
@@ -91,6 +107,16 @@ impl VecFd for FileFd {
   #[inline]
   fn release_in(_raw: &mut Rc<OwnedFd>, _inner: &mut DriverInner) -> Option<OwnedFd> {
     None
+  }
+
+  #[inline]
+  fn prep_write(fd: RawFd, iov: *const iovec, iov_cnt: u32, off: u64, user_data: u64) -> Sqe {
+    Sqe::prep_writev_at(fd, iov, iov_cnt, off, user_data)
+  }
+
+  #[inline]
+  fn prep_read(fd: RawFd, iov: *const iovec, iov_cnt: u32, off: u64, user_data: u64) -> Sqe {
+    Sqe::prep_readv_at(fd, iov, iov_cnt, off, user_data)
   }
 }
 
@@ -134,9 +160,9 @@ pub(crate) trait VecDir<B>: 'static {
 }
 
 /// Sends one scatter/gather vector.
-pub(crate) struct WriteDir<F, const OFFSET: bool>(PhantomData<F>);
+pub(crate) struct WriteDir<F>(PhantomData<F>);
 
-impl<B: IoVecBuf, F: VecFd, const OFFSET: bool> VecDir<B> for WriteDir<F, OFFSET> {
+impl<B: IoVecBuf, F: VecFd> VecDir<B> for WriteDir<F> {
   type Raw = B::Raw;
   type Guard = VecRawGuard<B>;
   type Iov = PooledIov;
@@ -170,26 +196,14 @@ impl<B: IoVecBuf, F: VecFd, const OFFSET: bool> VecDir<B> for WriteDir<F, OFFSET
 
   #[inline]
   fn prep(fd: RawFd, iov: *const iovec, iov_cnt: u32, off: u64, user_data: u64) -> Sqe {
-    if OFFSET {
-      Sqe::prep_writev_at(fd, iov, iov_cnt, off, user_data)
-    } else {
-      #[cfg(feature = "tcp")]
-      {
-        Sqe::prep_writev(fd, iov, iov_cnt, user_data)
-      }
-      #[cfg(not(feature = "tcp"))]
-      {
-        let _ = (fd, iov, iov_cnt, user_data);
-        unreachable!("a socket vector needs the tcp feature")
-      }
-    }
+    F::prep_write(fd, iov, iov_cnt, off, user_data)
   }
 }
 
 /// Receives into one scatter/gather vector.
-pub(crate) struct ReadDir<F, const OFFSET: bool>(PhantomData<F>);
+pub(crate) struct ReadDir<F>(PhantomData<F>);
 
-impl<B: IoVecBufMut, F: VecFd, const OFFSET: bool> VecDir<B> for ReadDir<F, OFFSET> {
+impl<B: IoVecBufMut, F: VecFd> VecDir<B> for ReadDir<F> {
   type Raw = B::Raw;
   type Guard = VecMutRawGuard<B>;
   type Iov = PooledIovMut;
@@ -229,19 +243,7 @@ impl<B: IoVecBufMut, F: VecFd, const OFFSET: bool> VecDir<B> for ReadDir<F, OFFS
 
   #[inline]
   fn prep(fd: RawFd, iov: *const iovec, iov_cnt: u32, off: u64, user_data: u64) -> Sqe {
-    if OFFSET {
-      Sqe::prep_readv_at(fd, iov, iov_cnt, off, user_data)
-    } else {
-      #[cfg(feature = "tcp")]
-      {
-        Sqe::prep_readv(fd, iov, iov_cnt, user_data)
-      }
-      #[cfg(not(feature = "tcp"))]
-      {
-        let _ = (fd, iov, iov_cnt, user_data);
-        unreachable!("a socket vector needs the tcp feature")
-      }
-    }
+    F::prep_read(fd, iov, iov_cnt, off, user_data)
   }
 }
 
@@ -366,16 +368,16 @@ impl<B: 'static, D: VecDir<B>> UringOp for VecOp<B, D> {
 
 /// Sends one scatter/gather vector over a socket.
 #[cfg(feature = "tcp")]
-pub(crate) type SocketWriteVecOp<B> = VecOp<B, WriteDir<SockFd, false>>;
+pub(crate) type SocketWriteVecOp<B> = VecOp<B, WriteDir<SockFd>>;
 
 /// Receives one scatter/gather vector over a socket.
 #[cfg(feature = "tcp")]
-pub(crate) type SocketReadVecOp<B> = VecOp<B, ReadDir<SockFd, false>>;
+pub(crate) type SocketReadVecOp<B> = VecOp<B, ReadDir<SockFd>>;
 
 /// Writes one scatter/gather vector at a file offset.
 #[cfg(feature = "fs")]
-pub(crate) type FileWriteVecOp<B> = VecOp<B, WriteDir<FileFd, true>>;
+pub(crate) type FileWriteVecOp<B> = VecOp<B, WriteDir<FileFd>>;
 
 /// Reads one scatter/gather vector at a file offset.
 #[cfg(feature = "fs")]
-pub(crate) type FileReadVecOp<B> = VecOp<B, ReadDir<FileFd, true>>;
+pub(crate) type FileReadVecOp<B> = VecOp<B, ReadDir<FileFd>>;

@@ -15,6 +15,7 @@
 //! pool for the next transfer.
 
 use std::{
+  cell::RefCell,
   future::Future,
   io,
   mem::MaybeUninit,
@@ -34,8 +35,8 @@ use crate::{
   cancel::{CTX_BYTE_CNT, OpFuture, UringOp, res_len, res_ok},
   net::SharedFd,
   uring::{
-    UringDriver,
-    abi::{Sqe, op_code},
+    DriverInner, UringDriver,
+    abi::{SpliceSpec, Sqe, op_code},
   },
 };
 
@@ -88,8 +89,10 @@ impl UringOp for SpliceOp {
     op_code::OP_SPLICE
   }
 
-  fn submit(
+  fn submit_in(
     self,
+    _driver: &Rc<RefCell<DriverInner>>,
+    _inner: &mut DriverInner,
     key: SlotKey,
     _slot_ctx_ptr: *mut [MaybeUninit<u8>; CTX_BYTE_CNT],
   ) -> (Sqe, Self::Raw) {
@@ -106,8 +109,18 @@ impl UringOp for SpliceOp {
     } = self;
     // A fixed index replaces the output descriptor; the input descriptor stays
     // raw, because `SPLICE_F_FD_IN_FIXED` is not set.
-    let sqe = Sqe::prep_splice(fd_in, off_in, fd_out, off_out, len, flag, key.encode())
-      .with_maybe_fixed(fixed_idx);
+    let sqe = Sqe::prep_splice(
+      SpliceSpec {
+        fd_in,
+        off_in,
+        fd_out,
+        off_out,
+        len,
+        splice_flag: flag,
+      },
+      key.encode(),
+    )
+    .with_maybe_fixed(fixed_idx);
     (sqe, (pipe, guard))
   }
 
@@ -151,8 +164,10 @@ impl UringOp for PollOutOp {
     op_code::OP_POLL_ADD
   }
 
-  fn submit(
+  fn submit_in(
     self,
+    _driver: &Rc<RefCell<DriverInner>>,
+    _inner: &mut DriverInner,
     key: SlotKey,
     _slot_ctx_ptr: *mut [MaybeUninit<u8>; CTX_BYTE_CNT],
   ) -> (Sqe, Self::Raw) {

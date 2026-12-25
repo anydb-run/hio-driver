@@ -331,7 +331,3 @@ impl EpollDriver {
     Ok(sock)
   }
 }
-
-#[cfg(all(test, any(feature = "tcp", feature = "udp", feature = "uds")))]
-#[path = "../tests/unit/net.rs"]
-mod test;

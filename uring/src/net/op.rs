@@ -178,8 +178,10 @@ impl UringOp for ShutdownOp {
     OP_SHUTDOWN
   }
 
-  fn submit(
+  fn submit_in(
     self,
+    _driver: &Rc<RefCell<DriverInner>>,
+    _inner: &mut DriverInner,
     key: SlotKey,
     _slot_ctx_ptr: *mut [MaybeUninit<u8>; CTX_BYTE_CNT],
   ) -> (Sqe, Self::Raw) {

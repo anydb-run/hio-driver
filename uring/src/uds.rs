@@ -13,11 +13,13 @@
 //! request instead of closing a number the kernel may still write to.
 
 use std::{
+  cell::RefCell,
   future::Future,
   io,
   mem::MaybeUninit,
   os::fd::{AsRawFd, FromRawFd, OwnedFd},
   ptr,
+  rc::Rc,
 };
 
 use hio_posix::uds::{SockAddrUn, bind_fd, open_unix, reclaim_stale};
@@ -32,7 +34,7 @@ use crate::{
   cancel::{BoxRawGuard, CTX_BYTE_CNT, OpFuture, UringOp},
   net::{SharedFd, UringSock, UringUnboundSock},
   uring::{
-    UringDriver,
+    DriverInner, UringDriver,
     abi::{
       Sqe,
       op_code::{OP_ACCEPT, OP_CONNECT},
@@ -57,8 +59,10 @@ impl UringOp for UdsAcceptOp {
     OP_ACCEPT
   }
 
-  fn submit(
+  fn submit_in(
     self,
+    _driver: &Rc<RefCell<DriverInner>>,
+    _inner: &mut DriverInner,
     key: SlotKey,
     _slot_ctx_ptr: *mut [MaybeUninit<u8>; CTX_BYTE_CNT],
   ) -> (Sqe, Self::Raw) {
@@ -120,8 +124,10 @@ impl UringOp for UdsConnectOp {
     OP_CONNECT
   }
 
-  fn submit(
+  fn submit_in(
     self,
+    _driver: &Rc<RefCell<DriverInner>>,
+    _inner: &mut DriverInner,
     key: SlotKey,
     _slot_ctx_ptr: *mut [MaybeUninit<u8>; CTX_BYTE_CNT],
   ) -> (Sqe, Self::Raw) {

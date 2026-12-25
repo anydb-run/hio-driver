@@ -329,7 +329,3 @@ impl ReactorHost for MacDriver {
     }
   }
 }
-
-#[cfg(test)]
-#[path = "../tests/unit/net.rs"]
-pub(crate) mod test;

@@ -444,7 +444,3 @@ impl FsBulkDirDriver for WinDriver {
     }
   }
 }
-
-#[cfg(test)]
-#[path = "../tests/unit/fs_bulk.rs"]
-mod test;

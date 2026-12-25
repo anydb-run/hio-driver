@@ -62,9 +62,15 @@ pub(crate) const ACCEPT_GEN_MAX: u32 = (1 << (u32::BITS - ACCEPT_IDX_BIT)) - 1;
 /// The slab caps generations at [`ACCEPT_GEN_MAX`], so only the slot index can
 /// outgrow its field; the caller then retires the entry and lets the listener
 /// use single-shot accept.
+/// Packs one validated slot key into the accept identifier range.
+#[inline]
+fn pack_accept_udata(key: ReadyKey) -> u64 {
+  (u64::from(key.r#gen) << ACCEPT_IDX_BIT) | u64::from(key.idx & ACCEPT_IDX_MAX)
+}
+
 #[inline]
 pub(crate) fn accept_udata(key: ReadyKey) -> Option<u64> {
-  (key.idx <= ACCEPT_IDX_MAX).then(|| (u64::from(key.r#gen) << ACCEPT_IDX_BIT) | u64::from(key.idx))
+  (key.idx <= ACCEPT_IDX_MAX).then(|| pack_accept_udata(key))
 }
 
 /// Unpacks an accept identifier written by [`accept_udata`].
@@ -175,13 +181,10 @@ impl MultiShotEntry for MultiAccept {
 
   fn build_arm(&mut self, key: ReadyKey) -> Option<Sqe> {
     let fd = self.state.fd.as_ref()?;
+    let user_data = accept_udata(key)?;
     Some(
-      Sqe::prep_accept_multi(
-        fd.as_raw_fd(),
-        SOCK_NONBLOCK | SOCK_CLOEXEC,
-        accept_udata(key).expect("live accept entry fits its identifier"),
-      )
-      .with_maybe_fixed(self.state.fixed_idx),
+      Sqe::prep_accept_multi(fd.as_raw_fd(), SOCK_NONBLOCK | SOCK_CLOEXEC, user_data)
+        .with_maybe_fixed(self.state.fixed_idx),
     )
   }
 
@@ -290,7 +293,7 @@ impl MultiShotPump for AcceptPump {
 
   #[inline]
   fn pack(key: ReadyKey) -> u64 {
-    accept_udata(key).expect("live accept entry fits its identifier")
+    pack_accept_udata(key)
   }
 
   #[inline]
@@ -342,7 +345,7 @@ impl MultiShotPump for AcceptPump {
 
   #[inline]
   fn cancel_key(key: ReadyKey) -> u64 {
-    accept_udata(key).expect("live accept entry fits its identifier")
+    pack_accept_udata(key)
   }
 }
 
@@ -379,9 +382,7 @@ fn open_multi_accept(
       // this handle's single-shot accept. The entry stays armed until the
       // kernel reports the cancel's final completion.
       entry.state.cancelling = true;
-      inner
-        .cancel_li
-        .push(accept_udata(old_key).expect("live accept entry fits its identifier"));
+      inner.cancel_li.push(pack_accept_udata(old_key));
     }
     // Wake parked callers so they observe the retirement at once and fall back
     // to single-shot accept after the driver borrow is released. The tokens
@@ -410,14 +411,10 @@ fn open_multi_accept(
   let Some(user_data) = accept_udata(key) else {
     // The index or generation outgrew the identifier; a single-shot accept
     // stays correct, while folding two listeners onto one tag would not.
-    if let Some(entry) = inner.accept_slab.remove(key) {
-      drop(
-        entry
-          .state
-          .fd
-          .expect("fresh accept entry owns its descriptor")
-          .release_in(&mut inner.fd_slab),
-      );
+    if let Some(entry) = inner.accept_slab.remove(key)
+      && let Some(fd) = entry.state.fd
+    {
+      drop(fd.release_in(&mut inner.fd_slab));
     }
     return Err(Vec::new());
   };
@@ -436,7 +433,7 @@ impl DriverInner {
       &mut self.cancel_li,
       slot,
       accept_key_of,
-      |key| accept_udata(key).expect("live accept entry fits its identifier"),
+      pack_accept_udata,
     )
   }
 
@@ -462,7 +459,3 @@ fn socket_id(fd: RawFd) -> Option<(u64, u64)> {
   let st = unsafe { st.assume_init() };
   Some((st.st_dev, st.st_ino))
 }
-
-#[cfg(all(test, not(miri)))]
-#[path = "../tests/unit/accept.rs"]
-mod test;

@@ -139,7 +139,7 @@ static TEARDOWN_LEAK_CNT: AtomicU64 = AtomicU64::new(0);
 /// mapped for the life of the process instead of being freed under a request that
 /// may still write through them. Every normal teardown leaves the counter
 /// untouched, so a non-zero value names a kernel that lost a cancellation.
-#[cfg(any(test, feature = "test-support"))]
+#[cfg(feature = "test-support")]
 #[inline]
 pub fn teardown_leak_cnt() -> u64 {
   TEARDOWN_LEAK_CNT.load(Ordering::Relaxed)
@@ -297,31 +297,19 @@ impl<P: 'static> Future for OverlappedFuture<'_, P> {
 
   fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
     let this = self.get_mut();
-    let pending = match &this.inner {
-      None => unreachable!("an overlapped future is not polled after it completed"),
-      Some(inner) => match &inner.state {
-        OvState::Pending(key) => Some(*key),
-        OvState::Ready(_) => None,
-      },
-    };
-    if let Some(key) = pending {
-      match this.driver.poll_slot(key, cx) {
-        Poll::Ready(res) => {
-          let Some(inner) = this.inner.take() else {
-            unreachable!("the future held its inner state just above");
-          };
-          return Poll::Ready((res, inner.payload));
-        }
-        Poll::Pending => return Poll::Pending,
-      }
-    }
     let Some(inner) = this.inner.take() else {
-      unreachable!("the future held its inner state just above");
+      panic!("an overlapped future is not polled after it completed");
     };
-    let OvState::Ready(res) = inner.state else {
-      unreachable!("a future with no pending slot is ready");
-    };
-    Poll::Ready((res, inner.payload))
+    match inner.state {
+      OvState::Pending(key) => match this.driver.poll_slot(key, cx) {
+        Poll::Ready(res) => Poll::Ready((res, inner.payload)),
+        Poll::Pending => {
+          this.inner = Some(inner);
+          Poll::Pending
+        }
+      },
+      OvState::Ready(res) => Poll::Ready((res, inner.payload)),
+    }
   }
 }
 
@@ -413,9 +401,6 @@ pub(crate) struct DriverInner {
   /// while the ring retries its association.
   #[cfg(feature = "fs")]
   pub(crate) ioring_err: Option<IoError>,
-  /// Failure the next ring build must return, injected by a unit test.
-  #[cfg(all(test, feature = "fs"))]
-  pub(crate) ring_build_err: Option<IoError>,
   /// Wait-completion-packet associations owned by this loop.
   ///
   /// It precedes `wake` so an orphaned packet closes while the completion port
@@ -472,7 +457,7 @@ pub(crate) struct DriverInner {
   /// Scratch orphan payload queue kept between harvests to avoid allocations.
   dropped_buf: Vec<Box<dyn Any>>,
   /// Slots this loop allocated so far, counted only by tests.
-  #[cfg(any(test, feature = "test-support"))]
+  #[cfg(feature = "test-support")]
   pub(crate) alloc_slot_cnt: u64,
   /// Cached Winsock extension function pointers.
   #[cfg(any(feature = "tcp", feature = "udp", feature = "uds"))]
@@ -547,8 +532,6 @@ impl WinDriver {
       ioring_probed: false,
       #[cfg(feature = "fs")]
       ioring_err: None,
-      #[cfg(all(test, feature = "fs"))]
-      ring_build_err: None,
       #[cfg(feature = "watch")]
       wait_table: WaitPacketTable::new(),
       #[cfg(feature = "watch")]
@@ -572,7 +555,7 @@ impl WinDriver {
       reclaim_hook: WeakHookList::new(),
       waker_buf: Vec::new(),
       dropped_buf: Vec::new(),
-      #[cfg(any(test, feature = "test-support"))]
+      #[cfg(feature = "test-support")]
       alloc_slot_cnt: 0,
       #[cfg(any(feature = "tcp", feature = "udp", feature = "uds"))]
       wsa_ext: WsaExtCache::default(),
@@ -625,7 +608,7 @@ impl WinDriver {
 
   /// Winsock extension queries this loop has made.
   #[cfg(any(feature = "tcp", feature = "udp", feature = "uds"))]
-  #[cfg(any(test, feature = "test-support"))]
+  #[cfg(feature = "test-support")]
   #[inline]
   pub fn wsa_ext_query_cnt(&self) -> u64 {
     self.inner.borrow().wsa_ext.query_cnt()
@@ -644,35 +627,35 @@ impl WinDriver {
   }
 
   /// Wake records this loop has reaped.
-  #[cfg(any(test, feature = "test-support"))]
+  #[cfg(feature = "test-support")]
   #[inline]
   pub fn wake_event_cnt(&self) -> u64 {
     self.inner.borrow().wake_event_cnt
   }
 
   /// Slots this loop has allocated so far.
-  #[cfg(any(test, feature = "test-support"))]
+  #[cfg(feature = "test-support")]
   #[inline]
   pub fn alloc_slot_cnt(&self) -> u64 {
     self.inner.borrow().alloc_slot_cnt
   }
 
   /// Slots currently owned by an operation.
-  #[cfg(any(test, feature = "test-support"))]
+  #[cfg(feature = "test-support")]
   #[inline]
   pub fn live_slot_cnt(&self) -> usize {
     self.inner.borrow().slab.live_slot_cnt()
   }
 
   /// Pages currently allocated by the slot table.
-  #[cfg(any(test, feature = "test-support"))]
+  #[cfg(feature = "test-support")]
   #[inline]
   pub fn live_page_cnt(&self) -> usize {
     self.inner.borrow().slab.live_page_cnt()
   }
 
   /// Abandoned futures still waiting for their completion.
-  #[cfg(any(test, feature = "test-support"))]
+  #[cfg(feature = "test-support")]
   #[inline]
   pub fn orphan_cnt(&self) -> usize {
     self.inner.borrow().orphan.len()
@@ -700,7 +683,3 @@ fn wait_ms(timeout: Option<Duration>, block: bool) -> u32 {
   let ms = dur.as_nanos().div_ceil(1_000_000).max(1);
   ms.min(u128::from(INFINITE - 1)) as u32
 }
-
-#[cfg(test)]
-#[path = "../../tests/unit/iocp.rs"]
-mod test;

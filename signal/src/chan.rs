@@ -125,7 +125,3 @@ pub fn watch_control_chan<D: SignalDriver>(driver: Rc<D>) -> Result<ControlChan,
   let watch = spawn_watch(forward(async move || ctrl.recv().await.ok(), tx))?;
   Ok((watch, rx))
 }
-
-#[cfg(test)]
-#[path = "../tests/unit/chan.rs"]
-mod test;

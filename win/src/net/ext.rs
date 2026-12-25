@@ -254,7 +254,7 @@ impl WsaExtCache {
   }
 
   /// Entry points this loop resolved.
-  #[cfg(any(test, feature = "test-support"))]
+  #[cfg(feature = "test-support")]
   #[inline]
   pub(crate) fn query_cnt(&self) -> u64 {
     self.query_cnt

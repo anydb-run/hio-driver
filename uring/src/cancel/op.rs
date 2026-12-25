@@ -18,7 +18,13 @@ impl UringOp for NopOp {
   }
 
   #[inline]
-  fn submit(self, key: SlotKey, _slot_ctx_ptr: *mut [MaybeUninit<u8>; CTX_BYTE_CNT]) -> (Sqe, ()) {
+  fn submit_in(
+    self,
+    _driver: &Rc<RefCell<DriverInner>>,
+    _inner: &mut DriverInner,
+    key: SlotKey,
+    _slot_ctx_ptr: *mut [MaybeUninit<u8>; CTX_BYTE_CNT],
+  ) -> (Sqe, ()) {
     (Sqe::prep_nop(key.encode()), ())
   }
 
@@ -60,7 +66,13 @@ impl UringOp for PollInOp {
   }
 
   #[inline]
-  fn submit(self, key: SlotKey, _slot_ctx_ptr: *mut [MaybeUninit<u8>; CTX_BYTE_CNT]) -> (Sqe, ()) {
+  fn submit_in(
+    self,
+    _driver: &Rc<RefCell<DriverInner>>,
+    _inner: &mut DriverInner,
+    key: SlotKey,
+    _slot_ctx_ptr: *mut [MaybeUninit<u8>; CTX_BYTE_CNT],
+  ) -> (Sqe, ()) {
     (Sqe::prep_poll_in(self.fd, key.encode()), ())
   }
 
@@ -119,8 +131,10 @@ impl UringOp for CloseOp {
     op_code::OP_CLOSE
   }
 
-  fn submit(
+  fn submit_in(
     self,
+    _driver: &Rc<RefCell<DriverInner>>,
+    _inner: &mut DriverInner,
     key: SlotKey,
     _slot_ctx_ptr: *mut [MaybeUninit<u8>; CTX_BYTE_CNT],
   ) -> (Sqe, RawFd) {

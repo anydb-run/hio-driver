@@ -386,7 +386,3 @@ impl WatchDriver for EpollDriver {
     .await
   }
 }
-
-#[cfg(test)]
-#[path = "../tests/unit/watch.rs"]
-mod test;

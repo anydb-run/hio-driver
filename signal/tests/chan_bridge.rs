@@ -107,3 +107,31 @@ fn watch_control_chan_forwards_reload_and_shutdown_in_order() {
   exec.ctx().drive_until_idle();
   assert!(watch.is_finished());
 }
+
+#[test]
+fn forward_applies_backpressure_on_bounded_chan() {
+  let (driver, exec) = setup();
+  let (tx, mut rx) = mpsc::bounded_async(1);
+  let watch = exec.block_on(async {
+    watch_to_chan(Rc::clone(&driver), SignalSet::INTERRUPT, tx).expect("watch")
+  });
+  driver.inject_signal(SignalKind::Interrupt);
+  exec.ctx().drive_until_idle();
+  assert!(
+    !watch.is_finished(),
+    "a full bounded queue must suspend the bridge instead of ending it"
+  );
+
+  driver.inject_signal(SignalKind::Interrupt);
+  exec.ctx().drive_until_idle();
+  assert!(!watch.is_finished());
+  assert_eq!(
+    exec.block_on(async { rx.recv().await }).expect("first"),
+    SignalKind::Interrupt
+  );
+  assert_eq!(
+    exec.block_on(async { rx.recv().await }).expect("second"),
+    SignalKind::Interrupt
+  );
+  assert!(!watch.is_finished());
+}

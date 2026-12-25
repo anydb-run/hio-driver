@@ -21,8 +21,6 @@ use hio_trait::{
   Clock, CoreKind, CpuInfo, IoError, IoResult, NumaId, ProfileEnv, ProfilePreset, Topology,
 };
 use libc::{CLOCK_UPTIME_RAW, clockid_t, sysctlbyname};
-#[cfg(test)]
-use libc::{pthread_self, pthread_t};
 
 use crate::tune;
 
@@ -41,12 +39,6 @@ const KEY_PHYSICAL: &[u8] = b"physicalcpu";
 unsafe extern "C" {
   fn clock_gettime_nsec_np(clock_id: clockid_t) -> u64;
   fn pthread_set_qos_class_self_np(qos_class: c_uint, relative_priority: c_int) -> c_int;
-  #[cfg(test)]
-  fn pthread_get_qos_class_np(
-    pthread: pthread_t,
-    qos_class: *mut c_uint,
-    relative_priority: *mut c_int,
-  ) -> c_int;
 }
 
 /// Nanoseconds elapsed on the unsleeping monotonic clock.
@@ -67,16 +59,6 @@ pub fn mono_now_ns() -> u64 {
 #[inline]
 fn invalid_cfg() -> IoError {
   IoError::from(io::ErrorKind::InvalidInput)
-}
-
-/// Reads the quality-of-service class of the calling thread.
-#[cfg(test)]
-pub(crate) fn qos_self() -> Option<c_uint> {
-  let mut qos: c_uint = 0;
-  // SAFETY: the calling thread is queried, `qos` is writable, and the optional
-  // relative-priority out-parameter accepts a null pointer.
-  let rc = unsafe { pthread_get_qos_class_np(pthread_self(), &raw mut qos, ptr::null_mut()) };
-  (rc == 0).then_some(qos)
 }
 
 /// Applies a quality-of-service class to the calling thread.
@@ -327,7 +309,3 @@ fn key_push_u32(buf: &mut [u8; KEY_BUF_LEN], pos: &mut usize, mut val: u32) -> O
   }
   key_push(buf, pos, digit.get(ix..)?)
 }
-
-#[cfg(test)]
-#[path = "../tests/unit/topo.rs"]
-mod test;

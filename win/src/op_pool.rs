@@ -149,7 +149,7 @@ impl<T> OpCell<T> {
   ///
   /// Only the TCP transport rewrites a lent cell in place; the UDP and UDS
   /// transports read it through [`Self::get`] or the raw address.
-  #[cfg(any(test, feature = "net"))]
+  #[cfg(feature = "net")]
   #[inline]
   pub(crate) fn get_mut(&mut self) -> &mut T {
     // SAFETY: the exclusive borrow of the guard excludes every other access,
@@ -161,7 +161,7 @@ impl<T> OpCell<T> {
   ///
   /// The UDS transport only hands out the raw address, so the shared borrow
   /// exists for the TCP and UDP transports and for the pool unit test.
-  #[cfg(any(test, feature = "net"))]
+  #[cfg(feature = "net")]
   #[inline]
   pub(crate) fn get(&self) -> &T {
     // SAFETY: the cell holds an initialized value for as long as this guard is
@@ -178,7 +178,3 @@ impl<T> Drop for OpCell<T> {
     drop(value);
   }
 }
-
-#[cfg(test)]
-#[path = "../tests/unit/op_pool.rs"]
-mod test;

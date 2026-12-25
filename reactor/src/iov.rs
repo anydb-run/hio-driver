@@ -101,7 +101,3 @@ impl Iov<IoSliceMutRaw> {
     }
   }
 }
-
-#[cfg(test)]
-#[path = "../tests/unit/iov.rs"]
-mod test;

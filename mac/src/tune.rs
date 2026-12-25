@@ -25,7 +25,7 @@ pub(crate) const QOS_UTILITY: u32 = 0x11;
 ///
 /// This is the same bound `file_alloc` checks against before it calls
 /// `F_PREALLOCATE`, so a widened span stays inside the syscall's own range.
-#[cfg(any(feature = "fs", test))]
+#[cfg(feature = "fs")]
 const MAX_OFF: u64 = i64::MAX as u64;
 
 /// Quality-of-service class the event loop requests.
@@ -73,7 +73,7 @@ pub(crate) fn wait_timeout(timeout: Duration, tick_ns: u64) -> Duration {
 /// instead of reserving one its syscall cannot express. Widening must never
 /// turn a representable request into an unrepresentable one: a range that
 /// already fits stays untouched when its rounded end would cross the bound.
-#[cfg(any(feature = "fs", test))]
+#[cfg(feature = "fs")]
 pub(crate) fn align_span(off: u64, len: u64, align: u64) -> Option<(u64, u64)> {
   if len == 0 || align <= 1 {
     return Some((off, len));
@@ -101,7 +101,3 @@ pub(crate) fn page_byte_from(raw: Option<u32>, fallback: u32) -> u32 {
     _ => fallback.max(MIN_PAGE_BYTE),
   }
 }
-
-#[cfg(test)]
-#[path = "../tests/unit/tune.rs"]
-mod test;

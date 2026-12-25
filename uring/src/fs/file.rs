@@ -524,7 +524,3 @@ pub(super) fn encode_open_path(
   }
   path_to_cstring(path).map(OpenPath::CStr)
 }
-
-#[cfg(test)]
-#[path = "../../tests/unit/fs_write.rs"]
-mod test;

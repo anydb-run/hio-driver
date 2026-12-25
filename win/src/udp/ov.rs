@@ -237,10 +237,9 @@ impl<P: 'static> Future for RecvFlagsFuture<'_, P> {
 
   fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
     let this = self.get_mut();
-    let (state, payload) = this
-      .inner
-      .take()
-      .expect("a datagram receive future is not polled after it completed");
+    let Some((state, payload)) = this.inner.take() else {
+      panic!("a datagram receive future is not polled after it completed");
+    };
     match state {
       OvState::Pending(key) => match this.driver.poll_slot_flags(key, cx, this.raw) {
         Poll::Ready(res) => Poll::Ready((res, payload)),

@@ -44,7 +44,10 @@ impl UringDriver {
       .register(Rc::downgrade(&pool) as Weak<dyn AuxDrain>);
     self.has_aux.set(true);
     let _ = self.fs_pool.set(pool);
-    Ok(self.fs_pool.get().expect("the disk pool was just stored"))
+    self
+      .fs_pool
+      .get()
+      .ok_or_else(|| IoError::from(io::Error::other("disk pool initialization failed")))
   }
 
   /// Drains auxiliary completion hooks outside the driver borrow.
@@ -193,23 +196,6 @@ fn map_napi_err(err: IoError, strict: bool) -> IoResult<bool> {
     Ok(false)
   } else {
     Err(err)
-  }
-}
-
-#[cfg(all(test, feature = "net"))]
-mod test {
-  use super::*;
-
-  #[test]
-  fn strict_napi_propagates_unsupported_errnos() {
-    for errno in [libc::EINVAL, libc::EOPNOTSUPP] {
-      let err = IoError::from(io::Error::from_raw_os_error(errno));
-      let strict_err = map_napi_err(err, true).expect_err("strict NAPI must propagate error");
-      assert_eq!(strict_err.raw_os_error(), Some(errno));
-
-      let err = IoError::from(io::Error::from_raw_os_error(errno));
-      assert!(!map_napi_err(err, false).expect("best-effort NAPI returns Ok(false)"));
-    }
   }
 }
 

@@ -37,7 +37,7 @@ mod rw;
 
 use ring::ring_flush;
 use rw::{WriteReq, read_at_with, write_at_with};
-#[cfg(any(test, feature = "test-support"))]
+#[cfg(feature = "test-support")]
 impl WinDriver {
   /// Jobs, staged inline completions and unpolled results still owned here.
   pub fn fs_offload_pending_cnt(&self) -> usize {

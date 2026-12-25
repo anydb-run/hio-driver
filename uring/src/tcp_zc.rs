@@ -15,7 +15,12 @@
 //! in between. A kernel that rejects the entry degrades to the plain send path
 //! once per core.
 
-use std::{cell::Cell, io, mem::MaybeUninit, rc::Rc};
+use std::{
+  cell::{Cell, RefCell},
+  io,
+  mem::MaybeUninit,
+  rc::Rc,
+};
 
 use hio_posix::MAX_RW_LEN;
 use hio_slab::SlotKey;
@@ -29,7 +34,7 @@ use crate::{
   net::{SharedFd, UringBufPool, UringManagedBuf, UringSock},
   recvm::{MultiRecvOutcome, MultiRecvWait, RecvItem, empty_buf},
   uring::{
-    UringDriver,
+    DriverInner, UringDriver,
     abi::{
       Sqe,
       op_code::{OP_RECV, OP_SEND_ZC},
@@ -107,8 +112,10 @@ impl UringOp for RecvSelectOp {
     self.pbuf.bgid()
   }
 
-  fn submit(
+  fn submit_in(
     self,
+    _driver: &Rc<RefCell<DriverInner>>,
+    _inner: &mut DriverInner,
     key: SlotKey,
     _slot_ctx_ptr: *mut [MaybeUninit<u8>; CTX_BYTE_CNT],
   ) -> (Sqe, Self::Raw) {
@@ -194,8 +201,10 @@ impl<B: IoBuf> UringOp for SendZcOp<B> {
     OP_SEND_ZC
   }
 
-  fn submit(
+  fn submit_in(
     self,
+    _driver: &Rc<RefCell<DriverInner>>,
+    _inner: &mut DriverInner,
     key: SlotKey,
     _slot_ctx_ptr: *mut [MaybeUninit<u8>; CTX_BYTE_CNT],
   ) -> (Sqe, Self::Raw) {

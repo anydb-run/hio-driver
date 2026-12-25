@@ -1,7 +1,7 @@
 //! Configuration-manager volume notification.
 
 use core::{ffi::c_void, mem::size_of};
-#[cfg(any(test, feature = "test-support"))]
+#[cfg(feature = "test-support")]
 use std::{cell::Cell, rc::Rc};
 use std::{
   io,
@@ -181,7 +181,7 @@ pub(super) struct MountNotify {
   /// State shared with the callback.
   pub(super) ctx: Arc<MountNotifyCtx>,
   /// Registrations this loop unregistered, observable by a test-support probe.
-  #[cfg(any(test, feature = "test-support"))]
+  #[cfg(feature = "test-support")]
   unregister_cnt: Rc<Cell<u64>>,
 }
 
@@ -189,7 +189,7 @@ impl MountNotify {
   /// Registers the volume-interface notification of one loop.
   pub(super) fn open(
     iocp: HANDLE,
-    #[cfg(any(test, feature = "test-support"))] unregister_cnt: Rc<Cell<u64>>,
+    #[cfg(feature = "test-support")] unregister_cnt: Rc<Cell<u64>>,
   ) -> IoResult<Self> {
     let Some(api) = cm_api() else {
       return Err(IoError::from(io::Error::new(
@@ -226,7 +226,7 @@ impl MountNotify {
     Ok(Self {
       handle,
       ctx,
-      #[cfg(any(test, feature = "test-support"))]
+      #[cfg(feature = "test-support")]
       unregister_cnt,
     })
   }
@@ -243,7 +243,7 @@ impl Drop for MountNotify {
       // exactly once, and the call only removes that registration.
       unsafe { (api.unregister)(self.handle) };
     }
-    #[cfg(any(test, feature = "test-support"))]
+    #[cfg(feature = "test-support")]
     self.unregister_cnt.set(self.unregister_cnt.get() + 1);
   }
 }

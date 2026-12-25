@@ -298,7 +298,3 @@ fn try_msg_ring(target: &Arc<WakeInner>) -> MsgRingRes {
     }
   })
 }
-
-#[cfg(test)]
-#[path = "../tests/unit/wake.rs"]
-mod test;

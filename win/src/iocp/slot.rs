@@ -183,7 +183,7 @@ impl WinDriver {
   /// there, so operations like `TransmitFile` need no extra per-slot storage.
   pub(crate) fn alloc_slot_with_off(&self, off: u64) -> (SlotKey, *mut OVERLAPPED) {
     let mut inner = self.inner.borrow_mut();
-    #[cfg(any(test, feature = "test-support"))]
+    #[cfg(feature = "test-support")]
     {
       inner.alloc_slot_cnt += 1;
     }
@@ -274,15 +274,6 @@ impl WinDriver {
     &self,
     buf: B,
   ) -> impl Future<Output = (IoResult<()>, B)> + use<'_, B> {
-    let (slot, post_err) = match self.post_nop() {
-      Ok(key) => (Some(key), None),
-      Err(err) => (None, Some(err)),
-    };
-    NopBufFuture {
-      driver: self,
-      slot,
-      buf: Some(buf),
-      post_err,
-    }
+    NopBufFuture::new(self, self.post_nop(), buf)
   }
 }

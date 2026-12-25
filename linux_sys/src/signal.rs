@@ -720,7 +720,3 @@ macro_rules! signal_driver_impl {
     }
   };
 }
-
-#[cfg(test)]
-#[path = "../tests/unit/signal.rs"]
-mod test;

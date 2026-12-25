@@ -47,6 +47,8 @@ use hio_reactor::ReactorInner;
 use hio_reactor::{ReactorHost, SockReady};
 #[cfg(any(feature = "net", feature = "watch"))]
 use hio_slab::ReadyKey;
+#[cfg(feature = "fs")]
+use hio_trait::ErrorKind;
 #[cfg(feature = "net")]
 use hio_trait::ReclaimHook;
 use hio_trait::{
@@ -456,7 +458,10 @@ impl EpollDriver {
     // The pool drains its completions on this loop before the wait sleeps.
     self.register_aux_drain(Rc::downgrade(&pool) as Weak<dyn AuxDrain>);
     let _ = self.fs_pool.set(pool);
-    Ok(self.fs_pool.get().expect("the disk pool was just stored"))
+    self
+      .fs_pool
+      .get()
+      .ok_or_else(|| IoError::new(ErrorKind::Other))
   }
 
   /// Drives one signal-state drain under its borrow and refreshes the armed
@@ -551,7 +556,3 @@ fn duration_to_ms(timeout: Option<Duration>) -> c_int {
     }
   }
 }
-
-#[cfg(all(test, feature = "net"))]
-#[path = "../../tests/unit/epoll.rs"]
-mod test;

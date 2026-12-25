@@ -27,6 +27,8 @@ mod sys;
 pub(crate) use const_def::*;
 pub(crate) use msg::*;
 pub(crate) use ring::*;
+#[cfg(all(feature = "fs", feature = "tcp"))]
+pub(crate) use sqe::SpliceSpec;
 #[cfg(feature = "fs")]
 pub(crate) use statx::*;
 pub(crate) use sys::*;

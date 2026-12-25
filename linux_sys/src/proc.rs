@@ -496,7 +496,7 @@ pub fn proc_spawn(
   // argv[0] keeps the caller's program name: busybox-style multi-call
   // binaries dispatch on it. `cprog` only names the file `execve` runs and
   // never leaks into the argument vector.
-  let argv0 = CString::new(prog_byte).expect("interior NUL bytes were rejected above");
+  let argv0 = cstring(prog_byte)?;
   let mut argv_ptr_li: Vec<*mut c_char> = Vec::with_capacity(arg_cstr_li.len() + 2);
   argv_ptr_li.push(argv0.as_ptr().cast_mut());
   argv_ptr_li.extend(arg_cstr_li.iter().map(|arg| arg.as_ptr().cast_mut()));

@@ -266,7 +266,7 @@ impl FixedFdTable {
         self.slot_li[idx as usize] = Slot::Registered;
         true
       }
-      Slot::Free => unreachable!("a reserved index is never free"),
+      Slot::Free => false,
     }
   }
 

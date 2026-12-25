@@ -8,7 +8,7 @@ impl WinDriver {
   ///
   /// A cancelled watch reaches zero once the loop harvested the completion of
   /// its cancellation, so tests use it to prove no association leaked.
-  #[cfg(any(test, feature = "test-support"))]
+  #[cfg(feature = "test-support")]
   pub fn wait_packet_cnt(&self) -> usize {
     self.inner().borrow().wait_table.len()
   }
@@ -165,7 +165,11 @@ impl WatchDriver for WinDriver {
     // SAFETY: the process handle is fresh and adopted exactly once.
     let proc = unsafe { OwnedHandle::from_raw_handle(raw) };
     let (hold, _) = await_wait_packet(self, proc.as_raw_handle(), Some(proc), None).await?;
-    let proc = hold.expect("the process handle returns with its wait");
+    let Some(proc) = hold else {
+      return Err(IoError::from(io::Error::other(
+        "missing wait packet handle",
+      )));
+    };
     let mut code = 0u32;
     // SAFETY: the handle is `SYNCHRONIZE`d, so the process already exited and
     // `code` is writable storage for its exit code.
@@ -256,7 +260,11 @@ impl WatchDriver for WinDriver {
       }
       let (_, ov) =
         await_wait_packet(self, event.as_raw_handle(), Some(event), Some((handle, ov))).await?;
-      let ov = ov.expect("the overlapped request returns with its wait");
+      let Some(ov) = ov else {
+        return Err(IoError::from(io::Error::other(
+          "missing overlapped request on wait packet",
+        )));
+      };
       let mut got = 0u32;
       // SAFETY: `ov` is the record the completed read was submitted with, and
       // `got` is writable; a zero wait only reads the recorded status.

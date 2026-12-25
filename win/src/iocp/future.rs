@@ -1,6 +1,18 @@
 //! No-op futures of the completion loop.
 
+use std::mem::replace;
+
 use super::*;
+
+/// Progress of one [`NopBufFuture`].
+enum NopBufState<B> {
+  /// Posting the entry failed up front; the first poll hands the error and payload back.
+  PostErr { err: IoError, buf: B },
+  /// Entry posted to the completion port, awaiting its slot.
+  Pending { key: SlotKey, buf: B },
+  /// Resolved; the future must not be polled again.
+  Done,
+}
 
 /// Future of one posted no-op that returns the payload on completion.
 ///
@@ -9,13 +21,21 @@ use super::*;
 /// the harvest that releases it.
 pub(super) struct NopBufFuture<'a, B: 'static> {
   /// Loop that owns the slot and the port.
-  pub(super) driver: &'a WinDriver,
-  /// Slot still awaiting its completion; `None` once the future finished.
-  pub(super) slot: Option<SlotKey>,
-  /// Payload returned on completion; `None` once it was handed back.
-  pub(super) buf: Option<B>,
-  /// Failure to post the record, reported by the first poll.
-  pub(super) post_err: Option<IoError>,
+  driver: &'a WinDriver,
+  /// Current statemachine progress and payload.
+  state: NopBufState<B>,
+}
+
+impl<'a, B: 'static> NopBufFuture<'a, B> {
+  /// Wraps a posted slot or its immediate post failure together with `buf`.
+  #[inline]
+  pub(super) fn new(driver: &'a WinDriver, post: IoResult<SlotKey>, buf: B) -> Self {
+    let state = match post {
+      Ok(key) => NopBufState::Pending { key, buf },
+      Err(err) => NopBufState::PostErr { err, buf },
+    };
+    Self { driver, state }
+  }
 }
 
 // The future never pins the payload, a payload that is moved out is never used
@@ -27,36 +47,23 @@ impl<B: 'static> Future for NopBufFuture<'_, B> {
 
   fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
     let this = self.get_mut();
-    if let Some(err) = this.post_err.take() {
-      let buf = this
-        .buf
-        .take()
-        .expect("the no-op payload is handed back exactly once");
-      return Poll::Ready((Err(err), buf));
-    }
-    let key = this
-      .slot
-      .expect("a no-op future is not polled after it completed");
-    match this.driver.poll_slot(key, cx) {
-      Poll::Ready(res) => {
-        this.slot = None;
-        let buf = this
-          .buf
-          .take()
-          .expect("the no-op payload is handed back exactly once");
-        Poll::Ready((res.map(|_| ()), buf))
-      }
-      Poll::Pending => Poll::Pending,
+    match replace(&mut this.state, NopBufState::Done) {
+      NopBufState::PostErr { err, buf } => Poll::Ready((Err(err), buf)),
+      NopBufState::Pending { key, buf } => match this.driver.poll_slot(key, cx) {
+        Poll::Ready(res) => Poll::Ready((res.map(|_| ()), buf)),
+        Poll::Pending => {
+          this.state = NopBufState::Pending { key, buf };
+          Poll::Pending
+        }
+      },
+      NopBufState::Done => panic!("a no-op future is not polled after it completed"),
     }
   }
 }
 
 impl<B: 'static> Drop for NopBufFuture<'_, B> {
   fn drop(&mut self) {
-    let Some(key) = self.slot.take() else {
-      return;
-    };
-    let Some(buf) = self.buf.take() else {
+    let NopBufState::Pending { key, buf } = replace(&mut self.state, NopBufState::Done) else {
       return;
     };
     // The kernel may still reference the inline overlay, so the context stays

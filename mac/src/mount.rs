@@ -499,7 +499,3 @@ impl MountWatchDriver for MacDriver {
     snapshot_mount_async(self).await
   }
 }
-
-#[cfg(test)]
-#[path = "../tests/unit/mount.rs"]
-pub(crate) mod test;

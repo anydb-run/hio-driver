@@ -61,10 +61,10 @@ pub(crate) struct IoRingBridge {
   /// Built entries the kernel has not taken yet.
   pub(super) pending_sqe: u32,
   /// Sentinel records this bridge delivered to the loop.
-  #[cfg(any(test, feature = "test-support"))]
+  #[cfg(feature = "test-support")]
   pub(super) sentinel_cnt: u64,
   /// Completions popped from the ring.
-  #[cfg(any(test, feature = "test-support"))]
+  #[cfg(feature = "test-support")]
   pub(super) cqe_cnt: u64,
   /// The wait completion packet is associated with the port.
   pub(super) armed: bool,
@@ -228,9 +228,9 @@ impl IoRingBridge {
       can_register_file,
       can_register_buf,
       pending_sqe: 0,
-      #[cfg(any(test, feature = "test-support"))]
+      #[cfg(feature = "test-support")]
       sentinel_cnt: 0,
-      #[cfg(any(test, feature = "test-support"))]
+      #[cfg(feature = "test-support")]
       cqe_cnt: 0,
       armed: true,
     }))
@@ -259,7 +259,7 @@ impl IoRingBridge {
   /// itself, while resetting after the drain could swallow the only wake-up
   /// between an empty pop and the reset.
   pub(crate) fn drain_and_rearm(&mut self, mut on_cqe: impl FnMut(IoRingCqe)) -> IoResult<usize> {
-    #[cfg(any(test, feature = "test-support"))]
+    #[cfg(feature = "test-support")]
     {
       self.sentinel_cnt += 1;
     }
@@ -282,7 +282,7 @@ impl IoRingBridge {
       // SAFETY: `cqe` is a writable out-parameter of the documented layout.
       let hr = unsafe { (self.api.pop)(self.ring.raw(), &raw mut cqe) };
       if hr == S_OK {
-        #[cfg(any(test, feature = "test-support"))]
+        #[cfg(feature = "test-support")]
         {
           self.cqe_cnt += 1;
         }

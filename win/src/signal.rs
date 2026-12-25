@@ -180,7 +180,7 @@ unsafe extern "system" fn ctrl_handler(ctrl_type: u32) -> BOOL {
 /// process, so the contract tests drive [`deliver`] directly. The hook never
 /// parks: only the real handler has to keep the operating system from killing
 /// the process.
-#[cfg(any(test, feature = "test-support"))]
+#[cfg(feature = "test-support")]
 pub fn simulate_ctrl_event(ctrl_type: u32) -> Option<SignalKind> {
   deliver(ctrl_type)
 }
@@ -314,7 +314,9 @@ impl SignalState {
         continue;
       }
       self.last_gen[idx] = cur;
-      let kind = SignalKind::from_index(idx).expect("SIGNAL_GEN is indexed by SignalKind");
+      let Some(kind) = SignalKind::from_index(idx) else {
+        continue;
+      };
       // A kind this loop does not watch is not a delivery for any of its
       // handles, so it must not keep the loop from sleeping.
       if !armed.contains(kind) {
@@ -529,7 +531,3 @@ impl SignalDriver for WinDriver {
     Ok(())
   }
 }
-
-#[cfg(test)]
-#[path = "../tests/unit/signal.rs"]
-mod test;

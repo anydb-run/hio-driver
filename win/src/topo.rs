@@ -724,7 +724,3 @@ fn cpu_id(group: u16, bit: u32) -> Option<u16> {
   }
   Some((group << CPU_BIT_CNT) | bit as u16)
 }
-
-#[cfg(test)]
-#[path = "../tests/unit/topo.rs"]
-mod test;

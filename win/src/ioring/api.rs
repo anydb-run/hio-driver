@@ -1,8 +1,5 @@
 //! Dynamic `IoRing` entry-point resolution.
 
-#[cfg(test)]
-use core::ffi::c_void;
-
 use super::*;
 
 /// Builds the error reported when the machine reports a configuration this
@@ -87,21 +84,6 @@ pub(super) fn raw_file_ref(handle: HANDLE) -> IoRingHandleRef {
   }
 }
 
-/// Builds the buffer reference the kernel reads for a raw address.
-///
-/// Every production transfer uses a registered buffer, so only the in-crate
-/// bridge tests still hand the kernel a raw address.
-#[cfg(test)]
-#[inline]
-pub(super) fn raw_buf_ref(ptr: *mut u8) -> IoRingBufRef {
-  IoRingBufRef {
-    Kind: fs::IORING_REF_RAW,
-    Buffer: fs::IORING_BUFFER_REF_0 {
-      Address: ptr.cast::<c_void>(),
-    },
-  }
-}
-
 /// File side of one ring operation.
 ///
 /// A raw handle is resolved by the kernel on every submission, while a
@@ -135,9 +117,6 @@ impl FileRef {
 /// the kernel never resolves a user pointer for that operation.
 #[derive(Clone, Copy)]
 pub(crate) enum BufRef {
-  /// Readable or writable address the kernel resolves for this operation.
-  #[cfg(test)]
-  Raw(*mut u8),
   /// Registered buffer index and the offset inside that buffer.
   Fixed { idx: u32, off: u32 },
 }
@@ -147,8 +126,6 @@ impl BufRef {
   #[inline]
   pub(super) fn to_ref(self) -> IoRingBufRef {
     match self {
-      #[cfg(test)]
-      Self::Raw(ptr) => raw_buf_ref(ptr),
       Self::Fixed { idx, off } => IoRingBufRef {
         Kind: fs::IORING_REF_REGISTERED,
         Buffer: fs::IORING_BUFFER_REF_0 {

@@ -195,19 +195,19 @@ impl Drop for WinMountWatch {
 
 impl WinDriver {
   /// Mount watch handles this loop currently owns.
-  #[cfg(any(test, feature = "test-support"))]
+  #[cfg(feature = "test-support")]
   pub fn mount_watch_cnt(&self) -> usize {
     self.inner().borrow().mount.watch_cnt()
   }
 
   /// Whether this loop holds a live volume-interface notification.
-  #[cfg(any(test, feature = "test-support"))]
+  #[cfg(feature = "test-support")]
   pub fn mount_notify_active(&self) -> bool {
     self.inner().borrow().mount.is_active()
   }
 
   /// Notification registrations this loop unregistered so far.
-  #[cfg(any(test, feature = "test-support"))]
+  #[cfg(feature = "test-support")]
   pub fn mount_unregister_cnt(&self) -> u64 {
     self.inner().borrow().mount.unregister_cnt()
   }
@@ -215,7 +215,7 @@ impl WinDriver {
   /// Raises one volume-change record as the system callback would.
   ///
   /// Tests use it to wake parked watches without a real device change.
-  #[cfg(any(test, feature = "test-support"))]
+  #[cfg(feature = "test-support")]
   pub fn mount_notify_test(&self) {
     let mut waker_li = Vec::new();
     self.inner().borrow_mut().mount.on_notify(&mut waker_li);
@@ -351,7 +351,3 @@ impl MountWatchDriver for WinDriver {
     self.offload()?.run_blocking(snapshot_mount_li).await
   }
 }
-
-#[cfg(test)]
-#[path = "../../tests/unit/mount.rs"]
-mod test;

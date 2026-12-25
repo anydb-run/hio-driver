@@ -5,12 +5,11 @@
 //! took the descriptor leaves an orphan slot that keeps every buffer the device
 //! may still touch alive until the completion arrives.
 //!
-//! One [`BareFuture`] serves every operation shape. A [`BareKind`] supplies the
-//! three things that differ: how the entry is submitted, how a completion turns
-//! into the future's value, and what a cancelled slot keeps alive. Transfer
-//! kinds dismantle their buffer with [`IoBufMut::into_raw_mut`] or
-//! [`IoBuf::into_raw`] before the address reaches the descriptor. The owner
-//! token is kept in a guard, so no reference over the device's memory is ever
+//! [`BareFuture`] drives eager operations whose result is decoded or copied out
+//! of the slot output buffer. [`BareBufFuture`] drives deferred transfer
+//! operations that dismantle their caller buffer with [`IoBufMut::into_raw_mut`]
+//! or [`IoBuf::into_raw`] before the address reaches the descriptor. The owner
+//! token stays inside a guard, so no reference over the device's memory is ever
 //! formed after submission and a cancellation transfers the guard intact.
 
 #[cfg(any(feature = "fs", feature = "net", feature = "watch"))]
@@ -39,8 +38,6 @@ use crate::{
   error::BareError,
 };
 
-/// A deferred kind that cannot submit was constructed without a descriptor.
-const TXT_NOT_STARTED: &str = "future polled before submission";
 /// Polling a resolved future observes a token that already left it.
 const TXT_POLLED_AFTER_DONE: &str = "future polled after completion";
 
@@ -61,64 +58,16 @@ pub(crate) struct OutKind<T: Copy> {
   _out: PhantomData<T>,
 }
 
-/// Progress of a transfer buffer.
-///
-/// `Done` makes a second poll after `Poll::Ready` harmless instead of observing
-/// a token that already left the future.
-#[cfg(feature = "fs")]
-enum BareBufState<B: IoBuf> {
-  /// Buffer still owned intact, before submission.
-  Init(B),
-  /// Buffer dismantled; the guard owns the allocation the device may touch.
-  Raw(BufRawGuard<B>),
-  /// Buffer returned to the caller.
-  Done,
-}
-
-/// Transfer that reads into a caller buffer.
-#[cfg(feature = "fs")]
-pub(crate) struct ReadKind<B: IoBufMut> {
-  /// Descriptor of the pending read.
-  req: BareReq,
-  /// Progress of the buffer.
-  state: BareBufState<B>,
-}
-
-/// Transfer that writes a caller buffer.
-#[cfg(feature = "fs")]
-pub(crate) struct WriteKind<B: IoBuf> {
-  /// Descriptor of the pending write.
-  req: BareReq,
-  /// Progress of the buffer.
-  state: BareBufState<B>,
-}
-
-/// Operation-specific half of one completion future.
-///
-/// Every method runs on a future that is pinned and alive, so a kind may move
-/// its own state out exactly once and restore a buffer it still owns. A method
-/// that finds its state already taken is a double poll after completion and
-/// panics instead of parking a future that can never be woken again.
+/// Operation-specific half of one eager completion future.
 pub(crate) trait BareKind {
   /// Value the future resolves to.
   type Output;
-
-  /// Hands a deferred operation to the driver on the first poll.
-  ///
-  /// Only a transfer kind submits on its first poll; an eager kind already
-  /// stored a key or a failure in its constructor.
-  #[cfg(feature = "fs")]
-  fn start(&mut self, _driver: &BareDriver) -> Result<u64, Self::Output> {
-    panic!("{TXT_NOT_STARTED}")
-  }
 
   /// Turns one landed completion into the future's value.
   fn finish(&mut self, driver: &BareDriver, key: u64, res: i32, flag: u32) -> Self::Output;
 
   /// Turns a submission failure into the future's value.
-  fn fail(&mut self, _err: IoError) -> Self::Output {
-    panic!("{TXT_NOT_STARTED}")
-  }
+  fn fail(&mut self, err: IoError) -> Self::Output;
 
   /// Turns a slot the driver no longer knows into the future's value.
   fn stale(&mut self, key: u64) -> Self::Output;
@@ -190,150 +139,8 @@ impl<T: Copy> BareKind for OutKind<T> {
   }
 }
 
-#[cfg(feature = "fs")]
-impl<B: IoBufMut> BareKind for ReadKind<B> {
-  type Output = (IoResult<usize>, B);
-
-  fn start(&mut self, driver: &BareDriver) -> Result<u64, Self::Output> {
-    let BareBufState::Init(buf) = replace(&mut self.state, BareBufState::Done) else {
-      panic!("{TXT_POLLED_AFTER_DONE}");
-    };
-    let (raw, head, cap) = buf.into_raw_mut();
-    // SAFETY: `raw` is the token of the split call above and is un-restored.
-    let guard = unsafe { BufRawGuard::<B>::new(raw) };
-    let Ok(len) = u32::try_from(cap) else {
-      // SAFETY: `guard` owns the token from the split call above and this is its
-      // only restore.
-      let buf = unsafe { guard.into_buf() };
-      return Err((Err(IoError::from(BareError::FieldOverflow)), buf));
-    };
-    self.req.addr = head as u64;
-    self.req.len = len;
-    self.state = BareBufState::Raw(guard);
-    match driver.submit(BareQueue::Blk, self.req) {
-      Ok(key) => Ok(key),
-      Err(err) => {
-        let BareBufState::Raw(guard) = replace(&mut self.state, BareBufState::Done) else {
-          panic!("{TXT_POLLED_AFTER_DONE}");
-        };
-        // SAFETY: the token was never restored, and the driver rejected the
-        // descriptor so the device never saw the buffer.
-        let buf = unsafe { guard.into_buf() };
-        Err((Err(err), buf))
-      }
-    }
-  }
-
-  fn finish(&mut self, _driver: &BareDriver, _key: u64, res: i32, _flag: u32) -> Self::Output {
-    let BareBufState::Raw(guard) = replace(&mut self.state, BareBufState::Done) else {
-      panic!("{TXT_POLLED_AFTER_DONE}");
-    };
-    // SAFETY: the completion proves the device finished with the token, and the
-    // guard owns its only un-restored copy.
-    let mut buf = unsafe { guard.into_buf() };
-    if res < 0 {
-      return (Err(device_err(res)), buf);
-    }
-    let len = res as usize;
-    // SAFETY: the device contract guarantees a successful read completion
-    // writes and reports no more than the descriptor's registered `len` (equal
-    // to `buf_cap`), so every byte below `len` is initialized.
-    unsafe { SetLen::set_len(&mut buf, len) };
-    (Ok(len), buf)
-  }
-
-  fn stale(&mut self, key: u64) -> Self::Output {
-    let BareBufState::Raw(guard) = replace(&mut self.state, BareBufState::Done) else {
-      panic!("{TXT_POLLED_AFTER_DONE}");
-    };
-    // SAFETY: the guard owns the only un-restored token of this buffer.
-    let buf = unsafe { guard.into_buf() };
-    (Err(BareError::StaleKey(key).into()), buf)
-  }
-
-  fn cancel_payload(&mut self) -> Option<Box<dyn Any>> {
-    let BareBufState::Raw(guard) = replace(&mut self.state, BareBufState::Done) else {
-      return None;
-    };
-    // The owner token is boxed only when the slot becomes an orphan; a
-    // cancellation while the descriptor is still queued leaves it unboxed.
-    Some(Box::new(guard))
-  }
-}
-
-#[cfg(feature = "fs")]
-impl<B: IoBuf> BareKind for WriteKind<B> {
-  type Output = (IoResult<usize>, B);
-
-  fn start(&mut self, driver: &BareDriver) -> Result<u64, Self::Output> {
-    let BareBufState::Init(buf) = replace(&mut self.state, BareBufState::Done) else {
-      panic!("{TXT_POLLED_AFTER_DONE}");
-    };
-    let (raw, head, len) = buf.into_raw();
-    // SAFETY: `raw` is the token of the split call above and is un-restored.
-    let guard = unsafe { BufRawGuard::<B>::new(raw) };
-    let Ok(len) = u32::try_from(len) else {
-      // SAFETY: `guard` owns the token from the split call above and this is its
-      // only restore.
-      let buf = unsafe { guard.into_buf() };
-      return Err((Err(IoError::from(BareError::FieldOverflow)), buf));
-    };
-    self.req.addr = head as u64;
-    self.req.len = len;
-    self.state = BareBufState::Raw(guard);
-    match driver.submit(BareQueue::Blk, self.req) {
-      Ok(key) => Ok(key),
-      Err(err) => {
-        let BareBufState::Raw(guard) = replace(&mut self.state, BareBufState::Done) else {
-          panic!("{TXT_POLLED_AFTER_DONE}");
-        };
-        // SAFETY: the token was never restored, and the driver rejected the
-        // descriptor so the device never saw the buffer.
-        let buf = unsafe { guard.into_buf() };
-        Err((Err(err), buf))
-      }
-    }
-  }
-
-  fn finish(&mut self, _driver: &BareDriver, _key: u64, res: i32, _flag: u32) -> Self::Output {
-    let BareBufState::Raw(guard) = replace(&mut self.state, BareBufState::Done) else {
-      panic!("{TXT_POLLED_AFTER_DONE}");
-    };
-    // SAFETY: the completion proves the device finished with the token, and the
-    // guard owns its only un-restored copy.
-    let buf = unsafe { guard.into_buf() };
-    let out = if res < 0 {
-      Err(device_err(res))
-    } else {
-      Ok(res as usize)
-    };
-    (out, buf)
-  }
-
-  fn stale(&mut self, key: u64) -> Self::Output {
-    let BareBufState::Raw(guard) = replace(&mut self.state, BareBufState::Done) else {
-      panic!("{TXT_POLLED_AFTER_DONE}");
-    };
-    // SAFETY: the guard owns the only un-restored token of this buffer.
-    let buf = unsafe { guard.into_buf() };
-    (Err(BareError::StaleKey(key).into()), buf)
-  }
-
-  fn cancel_payload(&mut self) -> Option<Box<dyn Any>> {
-    let BareBufState::Raw(guard) = replace(&mut self.state, BareBufState::Done) else {
-      return None;
-    };
-    // The owner token is boxed only when the slot becomes an orphan; a
-    // cancellation while the descriptor is still queued leaves it unboxed.
-    Some(Box::new(guard))
-  }
-}
-
-/// Progress of one completion future.
+/// Progress of one eager completion future.
 enum BareSlot {
-  /// Deferred kind whose submission has not happened yet.
-  #[cfg(feature = "fs")]
-  Init,
   /// Entry handed to the ring; the slot will carry the completion.
   Submitted(u64),
   /// Submission failed before the entry reached the ring.
@@ -342,19 +149,15 @@ enum BareSlot {
   Done,
 }
 
-/// Future backed by one driver slot.
-///
-/// The pinned projection is what lets a transfer kind register the address of
-/// its caller buffer: the buffer is dismantled only after the future is pinned,
-/// and every later poll touches the owner token instead of the allocation.
+/// Future backed by one driver slot for an eager operation.
 pub(crate) struct BareFuture<'a, K: BareKind> {
   /// Driver the operation is submitted to.
   driver: &'a BareDriver,
   /// Current progress.
   slot: BareSlot,
-  /// Operation-specific submission, completion and cancellation behavior.
+  /// Operation-specific completion and cancellation behavior.
   kind: K,
-  /// Keeps the future from being moved after a buffer address is registered.
+  /// Keeps the future from being moved after submission.
   _pin: PhantomPinned,
 }
 
@@ -369,18 +172,6 @@ impl<'a, K: BareKind> BareFuture<'a, K> {
     Self {
       driver,
       slot,
-      kind,
-      _pin: PhantomPinned,
-    }
-  }
-
-  /// Builds a future whose operation submits on its first poll.
-  #[cfg(feature = "fs")]
-  #[inline]
-  fn deferred(driver: &'a BareDriver, kind: K) -> Self {
-    Self {
-      driver,
-      slot: BareSlot::Init,
       kind,
       _pin: PhantomPinned,
     }
@@ -428,68 +219,16 @@ impl<'a, T: Copy> BareFuture<'a, OutKind<T>> {
   }
 }
 
-/// Future that reads into a caller buffer.
-#[cfg(feature = "fs")]
-pub(crate) type BareReadFuture<'a, B> = BareFuture<'a, ReadKind<B>>;
-
-#[cfg(feature = "fs")]
-impl<'a, B: IoBufMut> BareFuture<'a, ReadKind<B>> {
-  /// Builds a read that submits on its first poll.
-  pub(crate) fn new(driver: &'a BareDriver, req: BareReq, buf: B) -> Self {
-    Self::deferred(
-      driver,
-      ReadKind {
-        req,
-        state: BareBufState::Init(buf),
-      },
-    )
-  }
-}
-
-/// Future that writes a caller buffer.
-#[cfg(feature = "fs")]
-pub(crate) type BareWriteFuture<'a, B> = BareFuture<'a, WriteKind<B>>;
-
-#[cfg(feature = "fs")]
-impl<'a, B: IoBuf> BareFuture<'a, WriteKind<B>> {
-  /// Builds a write that submits on its first poll.
-  pub(crate) fn new(driver: &'a BareDriver, req: BareReq, buf: B) -> Self {
-    Self::deferred(
-      driver,
-      WriteKind {
-        req,
-        state: BareBufState::Init(buf),
-      },
-    )
-  }
-}
-
 impl<K: BareKind> Future for BareFuture<'_, K> {
   type Output = K::Output;
 
   fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
-    // SAFETY: a transfer kind dismantles its buffer only before the address
-    // reaches the descriptor, and every later poll touches the owner token
-    // instead of the allocation, so no pinned field is ever moved after
-    // submission.
+    // SAFETY: `self` never moves pinned fields after submission.
     let this = unsafe { self.get_unchecked_mut() };
     let key = match replace(&mut this.slot, BareSlot::Done) {
-      BareSlot::Failed(err) => {
-        return Poll::Ready(this.kind.fail(err));
-      }
-      #[cfg(feature = "fs")]
-      BareSlot::Init => match this.kind.start(this.driver) {
-        Ok(key) => {
-          this.slot = BareSlot::Submitted(key);
-          key
-        }
-        Err(out) => return Poll::Ready(out),
-      },
-      BareSlot::Submitted(key) => {
-        this.slot = BareSlot::Submitted(key);
-        key
-      }
-      // A second poll after completion must not touch taken state.
+      BareSlot::Failed(err) => return Poll::Ready(this.kind.fail(err)),
+      BareSlot::Submitted(key) => key,
+      // Contract: Rust futures must not be polled after returning `Poll::Ready`.
       BareSlot::Done => panic!("{TXT_POLLED_AFTER_DONE}"),
     };
     let (poll, displaced) = this.driver.poll_slot(key, cx.waker());
@@ -497,19 +236,16 @@ impl<K: BareKind> Future for BareFuture<'_, K> {
     // re-enter this driver, so it only drops once the table is free again.
     drop(displaced);
     match poll {
-      Poll::Pending => Poll::Pending,
+      Poll::Pending => {
+        this.slot = BareSlot::Submitted(key);
+        Poll::Pending
+      }
       Poll::Ready(Some((res, flag))) => {
-        // A fixed-size output reads the result buffer the slot still owns, so
-        // the kind finishes before the slot is released.
         let out = this.kind.finish(this.driver, key, res, flag);
         this.driver.release_slot(key);
-        this.slot = BareSlot::Done;
         Poll::Ready(out)
       }
-      Poll::Ready(None) => {
-        this.slot = BareSlot::Done;
-        Poll::Ready(this.kind.stale(key))
-      }
+      Poll::Ready(None) => Poll::Ready(this.kind.stale(key)),
     }
   }
 }
@@ -519,10 +255,183 @@ impl<K: BareKind> Drop for BareFuture<'_, K> {
     let BareSlot::Submitted(key) = replace(&mut self.slot, BareSlot::Done) else {
       return;
     };
-    // Build the owner token lazily: `cancel_slot` only calls `make` when the
-    // descriptor already left the driver queues, so a queued cancellation stays
-    // allocation-free.
     let kind = &mut self.kind;
     self.driver.cancel_slot(key, move || kind.cancel_payload());
+  }
+}
+
+/// Direction-specific decomposition and completion for [`BareBufFuture`].
+#[cfg(feature = "fs")]
+pub(crate) trait BareBufDir<B: IoBuf> {
+  /// Decomposes `buf` into its raw token, device address and byte capacity/length.
+  fn into_raw(buf: B) -> (B::Raw, u64, usize);
+
+  /// Updates `buf` from completion result `res` and returns the transferred length.
+  fn finish(buf: &mut B, res: i32) -> IoResult<usize>;
+}
+
+/// Read direction for [`BareBufFuture`].
+#[cfg(feature = "fs")]
+pub(crate) struct ReadDir;
+
+#[cfg(feature = "fs")]
+impl<B: IoBufMut> BareBufDir<B> for ReadDir {
+  #[inline]
+  fn into_raw(buf: B) -> (B::Raw, u64, usize) {
+    let (raw, head, cap) = buf.into_raw_mut();
+    (raw, head as u64, cap)
+  }
+
+  #[inline]
+  fn finish(buf: &mut B, res: i32) -> IoResult<usize> {
+    if res < 0 {
+      return Err(device_err(res));
+    }
+    let len = res as usize;
+    // SAFETY: the device contract guarantees a successful read completion
+    // writes and reports no more than the descriptor's registered `len` (equal
+    // to `buf_cap`), so every byte below `len` is initialized.
+    unsafe { SetLen::set_len(buf, len) };
+    Ok(len)
+  }
+}
+
+/// Write direction for [`BareBufFuture`].
+#[cfg(feature = "fs")]
+pub(crate) struct WriteDir;
+
+#[cfg(feature = "fs")]
+impl<B: IoBuf> BareBufDir<B> for WriteDir {
+  #[inline]
+  fn into_raw(buf: B) -> (B::Raw, u64, usize) {
+    let (raw, head, len) = buf.into_raw();
+    (raw, head as u64, len)
+  }
+
+  #[inline]
+  fn finish(_buf: &mut B, res: i32) -> IoResult<usize> {
+    if res < 0 {
+      Err(device_err(res))
+    } else {
+      Ok(res as usize)
+    }
+  }
+}
+
+/// Progress of one deferred buffer transfer future.
+#[cfg(feature = "fs")]
+enum BareBufSlot<B: IoBuf> {
+  /// Buffer still owned intact, before submission.
+  Init { req: BareReq, buf: B },
+  /// Entry handed to the ring; the guard owns the dismantled buffer until completion.
+  Submitted { key: u64, guard: BufRawGuard<B> },
+  /// Resolved and buffer returned to the caller.
+  Done,
+}
+
+/// Future that reads or writes a caller buffer on the block ring.
+#[cfg(feature = "fs")]
+pub(crate) struct BareBufFuture<'a, B: IoBuf + 'static, D: BareBufDir<B>> {
+  /// Driver the operation is submitted to.
+  driver: &'a BareDriver,
+  /// Current progress and buffer ownership.
+  slot: BareBufSlot<B>,
+  /// Direction marker.
+  _dir: PhantomData<D>,
+  /// Keeps the future from being moved after a buffer address is registered.
+  _pin: PhantomPinned,
+}
+
+/// Future that reads into a caller buffer.
+#[cfg(feature = "fs")]
+pub(crate) type BareReadFuture<'a, B> = BareBufFuture<'a, B, ReadDir>;
+
+/// Future that writes a caller buffer.
+#[cfg(feature = "fs")]
+pub(crate) type BareWriteFuture<'a, B> = BareBufFuture<'a, B, WriteDir>;
+
+#[cfg(feature = "fs")]
+impl<'a, B: IoBuf + 'static, D: BareBufDir<B>> BareBufFuture<'a, B, D> {
+  /// Builds a transfer that submits on its first poll.
+  pub(crate) fn new(driver: &'a BareDriver, req: BareReq, buf: B) -> Self {
+    Self {
+      driver,
+      slot: BareBufSlot::Init { req, buf },
+      _dir: PhantomData,
+      _pin: PhantomPinned,
+    }
+  }
+}
+
+#[cfg(feature = "fs")]
+impl<B: IoBuf + 'static, D: BareBufDir<B>> Future for BareBufFuture<'_, B, D> {
+  type Output = (IoResult<usize>, B);
+
+  fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+    // SAFETY: the buffer is dismantled only before the address reaches the
+    // descriptor, and every later poll touches the owner token instead of the
+    // allocation, so no pinned field moves after submission.
+    let this = unsafe { self.get_unchecked_mut() };
+    let (key, guard) = match replace(&mut this.slot, BareBufSlot::Done) {
+      BareBufSlot::Init { mut req, buf } => {
+        let (raw, addr, byte_len) = D::into_raw(buf);
+        // SAFETY: `raw` is the token of the matching decomposition above and is un-restored.
+        let guard = unsafe { BufRawGuard::<B>::new(raw) };
+        let Ok(len) = u32::try_from(byte_len) else {
+          // SAFETY: `guard` owns the token from the split call above and this is its only restore.
+          let buf = unsafe { guard.into_buf() };
+          return Poll::Ready((Err(IoError::from(BareError::FieldOverflow)), buf));
+        };
+        req.addr = addr;
+        req.len = len;
+        match this.driver.submit(BareQueue::Blk, req) {
+          Ok(key) => (key, guard),
+          Err(err) => {
+            // SAFETY: the token was never restored and the driver rejected the descriptor.
+            let buf = unsafe { guard.into_buf() };
+            return Poll::Ready((Err(err), buf));
+          }
+        }
+      }
+      BareBufSlot::Submitted { key, guard } => (key, guard),
+      // Contract: Rust futures must not be polled after returning `Poll::Ready`
+      // because the caller buffer `B` has already been moved back to the caller.
+      BareBufSlot::Done => panic!("{TXT_POLLED_AFTER_DONE}"),
+    };
+    let (poll, displaced) = this.driver.poll_slot(key, cx.waker());
+    drop(displaced);
+    match poll {
+      Poll::Pending => {
+        this.slot = BareBufSlot::Submitted { key, guard };
+        Poll::Pending
+      }
+      Poll::Ready(Some((res, _flag))) => {
+        // SAFETY: the completion proves the device finished with the token, and
+        // `guard` owns its only un-restored copy.
+        let mut buf = unsafe { guard.into_buf() };
+        let out = D::finish(&mut buf, res);
+        this.driver.release_slot(key);
+        Poll::Ready((out, buf))
+      }
+      Poll::Ready(None) => {
+        // SAFETY: `guard` owns the only un-restored token of this buffer.
+        let buf = unsafe { guard.into_buf() };
+        Poll::Ready((Err(BareError::StaleKey(key).into()), buf))
+      }
+    }
+  }
+}
+
+#[cfg(feature = "fs")]
+impl<B: IoBuf + 'static, D: BareBufDir<B>> Drop for BareBufFuture<'_, B, D> {
+  fn drop(&mut self) {
+    let BareBufSlot::Submitted { key, guard } = replace(&mut self.slot, BareBufSlot::Done) else {
+      return;
+    };
+    // Box the owner token lazily only when the slot already left the driver queue.
+    let mut slot = Some(guard);
+    self.driver.cancel_slot(key, move || {
+      slot.take().map(|guard| Box::new(guard) as Box<dyn Any>)
+    });
   }
 }

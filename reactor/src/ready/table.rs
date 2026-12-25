@@ -227,13 +227,6 @@ impl SockReadyTable {
     closed_cnt
   }
 
-  /// Overrides the generation a free slot hands out next, for tests that reach
-  /// the generation ring without `GEN_MAX` reuses.
-  #[cfg(test)]
-  pub(super) fn set_slot_gen(&mut self, idx: u32, r#gen: u32) {
-    self.slot_li[idx as usize].next_gen = r#gen;
-  }
-
   /// Slots currently bound to a live socket.
   #[inline]
   pub fn live_cnt(&self) -> usize {

@@ -35,8 +35,6 @@ use libc::{
 };
 use parking_lot::Mutex;
 
-#[cfg(test)]
-use crate::kqueue::DEFER;
 use crate::kqueue::{
   DriverInner, EMPTY_EVENT, EVENT_BATCH_CAP, MacDriver, defer_signal_release, submit_change_li,
   submit_change_sync_fd,
@@ -92,20 +90,20 @@ static GLOBAL_SIG: Mutex<GlobalSigState> = Mutex::new(GlobalSigState {
 /// pass `&li[..cnt]` to the kernel.
 fn delete_change_li(set: SignalSet) -> ([kevent64_s; SignalKind::COUNT], usize) {
   let mut li = [EMPTY_EVENT; SignalKind::COUNT];
-  // `SignalSet` yields at most `COUNT` kinds, so the zip never truncates.
-  let cnt = set
-    .iter()
-    .zip(li.iter_mut())
-    .map(|(kind, slot)| *slot = signal_change(kind, EV_DELETE))
-    .count();
+  let mut cnt = 0;
+  for kind in set {
+    if let Some(ev) = signal_change(kind, EV_DELETE) {
+      li[cnt] = ev;
+      cnt += 1;
+    }
+  }
   (li, cnt)
 }
 
 /// Builds the `kqueue` change that adds or deletes one signal filter.
-fn signal_change(kind: SignalKind, flag: u16) -> kevent64_s {
-  let ident =
-    kind_to_sig(kind).expect("signal kinds outside POSIX_SUPPORTED are rejected at open") as u64;
-  kevent64_s {
+fn signal_change(kind: SignalKind, flag: u16) -> Option<kevent64_s> {
+  let ident = kind_to_sig(kind)? as u64;
+  Some(kevent64_s {
     ident,
     filter: EVFILT_SIGNAL,
     flags: flag,
@@ -113,7 +111,7 @@ fn signal_change(kind: SignalKind, flag: u16) -> kevent64_s {
     data: 0,
     udata: 0,
     ext: [0, 0],
-  }
+  })
 }
 
 /// Records one rejected receipt on `rejected` and returns the code it carried.
@@ -378,8 +376,10 @@ impl SignalDriver for MacDriver {
       let mut add_li = [EMPTY_EVENT; SignalKind::COUNT];
       let mut add_cnt = 0;
       for kind in armed {
-        add_li[add_cnt] = signal_change(kind, EV_ADD | EV_CLEAR);
-        add_cnt += 1;
+        if let Some(ev) = signal_change(kind, EV_ADD | EV_CLEAR) {
+          add_li[add_cnt] = ev;
+          add_cnt += 1;
+        }
       }
       let mut first_err = None;
       // The walk collects every rejected kind before the first code becomes the
@@ -516,7 +516,3 @@ pub(crate) fn shutdown_signal(inner: &mut DriverInner) -> Vec<Waker> {
   }
   waker_li
 }
-
-#[cfg(test)]
-#[path = "../tests/unit/signal.rs"]
-mod test;

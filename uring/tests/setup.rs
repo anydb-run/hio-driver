@@ -9,8 +9,10 @@
 
 pub mod support;
 
+use std::time::Duration;
+
 use hio_trait::{
-  DriverCfg, ErrorKind, IoDriver, PollMode, SetupTier,
+  CoreId, DriverCfg, ErrorKind, IoDriver, PollMode, RemoteWake, SetupTier,
   SetupTier::{Portable, SingleIssuer, Taskrun, TaskrunNoSqarray},
 };
 use hio_uring::UringDriver;
@@ -129,4 +131,36 @@ fn an_invalid_geometry_is_rejected_before_setup() {
       Err(err) => assert_eq!(err.kind(), ErrorKind::InvalidInput),
     }
   }
+}
+
+/// Direct external wakes deliver to `eventfd`, and `close()` latches both wake
+/// paths as idempotent no-ops.
+#[test]
+fn wake_delivers_directly_and_close_latches() {
+  let Some((target, wake)) = (match UringDriver::new(&DriverCfg::new()) {
+    Ok(pair) => Some(pair),
+    Err(err)
+      if matches!(
+        err.kind(),
+        ErrorKind::Unsupported | ErrorKind::PermissionDenied
+      ) =>
+    {
+      None
+    }
+    Err(err) => panic!("io_uring driver creation failed: {err}"),
+  }) else {
+    return;
+  };
+  wake.wake().expect("first direct wake");
+  wake.wake().expect("second direct wake");
+  target
+    .submit_wait(Some(Duration::from_millis(50)))
+    .expect("wait on target ring");
+  assert!(target.event_wake_cnt() >= 1);
+
+  drop(target);
+  wake.wake().expect("closed external wake is a no-op");
+  wake
+    .wake_from_core(CoreId(0))
+    .expect("closed cross-core wake is a no-op");
 }

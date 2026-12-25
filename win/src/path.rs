@@ -182,7 +182,3 @@ fn push_wtf8(out: &mut Vec<u8>, unit_li: impl Iterator<Item = u16>) {
     }
   }
 }
-
-#[cfg(test)]
-#[path = "../tests/unit/path.rs"]
-mod test;

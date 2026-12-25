@@ -8,6 +8,7 @@
 //! until the completion lands even when the future is dropped and cancelled.
 
 use std::{
+  cell::RefCell,
   io,
   mem::MaybeUninit,
   os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd},
@@ -25,7 +26,7 @@ use libc::{F_DUPFD_CLOEXEC, POLLIN, fcntl};
 
 use crate::{
   cancel::{CTX_BYTE_CNT, OpFuture, UringOp},
-  uring::{UringDriver, abi::Sqe, op_code},
+  uring::{DriverInner, UringDriver, abi::Sqe, op_code},
 };
 
 /// One `POLL_ADD` wait registered on the ring.
@@ -59,8 +60,10 @@ impl UringOp for PollFdOp {
     op_code::OP_POLL_ADD
   }
 
-  fn submit(
+  fn submit_in(
     self,
+    _driver: &Rc<RefCell<DriverInner>>,
+    _inner: &mut DriverInner,
     key: SlotKey,
     _slot_ctx_ptr: *mut [MaybeUninit<u8>; CTX_BYTE_CNT],
   ) -> (Sqe, Self::Raw) {

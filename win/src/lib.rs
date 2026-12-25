@@ -91,7 +91,7 @@ mod watch;
 pub use fs::{FixedIoRef, WinFile};
 #[cfg(all(target_os = "windows", feature = "idle"))]
 pub use idle::WinIdleSet;
-#[cfg(all(target_os = "windows", any(test, feature = "test-support")))]
+#[cfg(all(target_os = "windows", feature = "test-support"))]
 pub use iocp::teardown_leak_cnt;
 #[cfg(target_os = "windows")]
 pub use iocp::{WinDriver, WinPlatform};
@@ -105,11 +105,7 @@ pub use net::{UnboundSock, WinBufPool, WinManagedBuf, WinSock};
 pub use shm::WinShm;
 #[cfg(all(target_os = "windows", feature = "signal"))]
 pub use signal::WinSignal;
-#[cfg(all(
-  target_os = "windows",
-  feature = "signal",
-  any(test, feature = "test-support")
-))]
+#[cfg(all(target_os = "windows", feature = "signal", feature = "test-support"))]
 pub use signal::simulate_ctrl_event;
 #[cfg(all(target_os = "windows", feature = "tcp"))]
 pub use tcp::probe::ZeroRecvProbe;

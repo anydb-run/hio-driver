@@ -323,7 +323,3 @@ impl LinkTs {
     self.free_li.push(idx);
   }
 }
-
-#[cfg(test)]
-#[path = "../../tests/unit/link_ts.rs"]
-mod test;

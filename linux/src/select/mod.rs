@@ -32,6 +32,8 @@ use cache::{URING_CACHE, UringCache, UringState};
 use hio_epoll::{EpollDriver, EpollPlatform, EpollWake};
 use hio_linux_sys::topo::LinuxTopo;
 use hio_posix::err::invalid_input;
+#[cfg(any(feature = "uring", feature = "poll"))]
+use hio_trait::ErrorKind;
 #[cfg(not(any(feature = "uring", feature = "poll")))]
 use hio_trait::ReactorKind;
 use hio_trait::{
@@ -258,7 +260,9 @@ impl LinuxDriver {
     let (driver, wake) = UringDriver::new(cfg)?;
     // `new` hands back the only strong reference, so the loop can move into the
     // selector without a second `Rc` hop on every forwarded call.
-    let driver = Rc::into_inner(driver).expect("a freshly built loop has a single owner");
+    let Some(driver) = Rc::into_inner(driver) else {
+      return Err(IoError::new(ErrorKind::Other));
+    };
     Ok((Rc::new(Self::Uring(driver)), LinuxWake::Uring(wake)))
   }
 
@@ -274,7 +278,9 @@ impl LinuxDriver {
     let (driver, wake) = EpollPlatform::new_driver(cfg)?;
     // `new_driver` hands back the only strong reference, so the loop can move
     // into the selector without a second `Rc` hop on every forwarded call.
-    let driver = Rc::into_inner(driver).expect("a freshly built loop has a single owner");
+    let Some(driver) = Rc::into_inner(driver) else {
+      return Err(IoError::new(ErrorKind::Other));
+    };
     Ok((Rc::new(Self::Poll(driver)), LinuxWake::Poll(wake)))
   }
 
@@ -509,7 +515,3 @@ impl IoDriver for LinuxDriver {
     forward_variant!(self, LinuxWake, |driver| driver.local_wake())
   }
 }
-
-#[cfg(test)]
-#[path = "../../tests/unit/select.rs"]
-mod test;

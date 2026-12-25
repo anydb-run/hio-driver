@@ -7,61 +7,37 @@ impl IoRingBridge {
   #[inline]
   pub(crate) fn build_rw(&mut self, req: IoRingRwReq) -> IoResult<()> {
     if req.is_read {
-      self.build_read(req.file, req.buf, req.len, req.off, req.key, RING_FLAG_NONE)
+      self.build_read(req, RING_FLAG_NONE)
     } else {
-      self.build_write(req.file, req.buf, req.len, req.off, req.key, RING_FLAG_NONE)
+      self.build_write(req, RING_FLAG_NONE)
     }
   }
 
-  /// Builds one read of `len` bytes at `off` into `buf`.
-  ///
-  /// `flag` is zero or more `BUILD_FLAG_*` bits.
-  #[expect(
-    clippy::too_many_arguments,
-    reason = "mirrors the IoRing build-read entry one kernel argument at a time"
-  )]
-  pub(crate) fn build_read(
-    &mut self,
-    file: FileRef,
-    buf: BufRef,
-    len: u32,
-    off: u64,
-    key: SlotKey,
-    flag: u32,
-  ) -> IoResult<()> {
-    let file_ref = file.to_ref();
-    let buf_ref = buf.to_ref();
-    let user_data = key.encode() as usize;
+  /// Builds one read request.
+  pub(crate) fn build_read(&mut self, req: IoRingRwReq, flag: u32) -> IoResult<()> {
+    let file_ref = req.file.to_ref();
+    let buf_ref = req.buf.to_ref();
+    let user_data = req.key.encode() as usize;
     let sqe_flag = sqe_flag(flag);
     self.build_sqe(|api, ring| {
       // SAFETY: both references name live kernel objects and caller buffers for
       // the whole operation, and `user_data` is the slot key.
-      unsafe { (api.build_read)(ring, file_ref, buf_ref, len, off, user_data, sqe_flag) }
+      unsafe {
+        (api.build_read)(
+          ring, file_ref, buf_ref, req.len, req.off, user_data, sqe_flag,
+        )
+      }
     })
   }
 
-  /// Builds one write of `len` bytes at `off` from `buf`.
-  ///
-  /// `flag` is zero or more `BUILD_FLAG_*` bits.
-  #[expect(
-    clippy::too_many_arguments,
-    reason = "mirrors the IoRing build-write entry one kernel argument at a time"
-  )]
-  pub(crate) fn build_write(
-    &mut self,
-    file: FileRef,
-    buf: BufRef,
-    len: u32,
-    off: u64,
-    key: SlotKey,
-    flag: u32,
-  ) -> IoResult<()> {
+  /// Builds one write request.
+  pub(crate) fn build_write(&mut self, req: IoRingRwReq, flag: u32) -> IoResult<()> {
     let Some(build) = self.api.build_write else {
       return Err(unsupported("this IoRing has no write support"));
     };
-    let file_ref = file.to_ref();
-    let buf_ref = buf.to_ref();
-    let user_data = key.encode() as usize;
+    let file_ref = req.file.to_ref();
+    let buf_ref = req.buf.to_ref();
+    let user_data = req.key.encode() as usize;
     let write_flag = write_flag(flag);
     let sqe_flag = sqe_flag(flag);
     self.build_sqe(|_api, ring| {
@@ -70,7 +46,7 @@ impl IoRingBridge {
       // resolved ring export.
       unsafe {
         build(
-          ring, file_ref, buf_ref, len, off, write_flag, user_data, sqe_flag,
+          ring, file_ref, buf_ref, req.len, req.off, write_flag, user_data, sqe_flag,
         )
       }
     })

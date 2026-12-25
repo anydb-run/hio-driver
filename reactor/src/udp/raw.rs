@@ -5,11 +5,14 @@ use std::{
 };
 
 #[cfg(target_os = "linux")]
-use hio_posix::net_ext::{is_gso_err, put_seg_cmsg};
+use hio_posix::net_ext::{hdr_ptr, is_gso_err, put_seg_cmsg};
 use hio_posix::{
   err::{retry_eintr_size, would_block},
   net::SockAddrBuf,
-  net_ext::{BATCH_MAX, CTRL_BYTE_CNT, CTRL_WORD_CNT, same_sock_addr},
+  net_ext::{
+    BATCH_MAX, CTRL_BYTE_CNT, CTRL_WORD_CNT, MsghdrX, check_dest, empty_msg, fill_send_msg_x,
+    hdr_mut, same_sock_addr, set_datalen, take_recv_meta,
+  },
 };
 use hio_trait::{IoError, IoResult, IoSliceRaw, TXT_SEG_ZERO, UdpPktMeta, batch_byte_cnt};
 #[cfg(target_os = "linux")]
@@ -18,12 +21,7 @@ use hio_trait::{gso_fit_cnt, max_gso_payload};
 use libc::sendmsg;
 use libc::{EISCONN, MSG_DONTWAIT, iovec, recv, recvfrom, recvmsg, send, sendto};
 
-#[cfg(target_os = "linux")]
-use super::msg::hdr_ptr;
-use super::{
-  batch::UdpBatchHost,
-  msg::{MsghdrX, empty_msg, fill_send_msg_x, hdr_mut, set_datalen, take_recv_meta},
-};
+use super::batch::UdpBatchHost;
 use crate::host::ReactorHost;
 #[cfg(target_os = "linux")]
 use crate::net::Sock;
@@ -77,24 +75,6 @@ pub(super) fn recv_connected_raw(fd: RawFd, dst: *mut u8, cap: usize) -> Option<
     Ok(n) => Some(Ok(n)),
     Err(err) if would_block(&err) => None,
     Err(err) => Some(Err(err)),
-  }
-}
-
-/// Rejects destinations other than the peer of a connected socket.
-///
-/// The peer comes from the handle cache updated by [`udp_connect`], so a
-/// batched send costs no `getpeername`. The lookup also guards a batched call:
-/// a kernel may take a fast path for a connected datagram socket and silently
-/// ignore every header destination there, whereas `sendto` answers `EISCONN`
-/// for the same mismatch.
-pub(super) fn check_dest(peer: Option<SocketAddr>, addr_li: &[SocketAddr]) -> IoResult<()> {
-  let Some(peer) = peer else {
-    return Ok(());
-  };
-  if addr_li.iter().all(|addr| same_sock_addr(peer, *addr)) {
-    Ok(())
-  } else {
-    Err(IoError::from(io::Error::from_raw_os_error(EISCONN)))
   }
 }
 

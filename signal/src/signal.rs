@@ -2,7 +2,7 @@
 
 use std::rc::Rc;
 
-use hio_trait::{SignalDriver, SignalKind, SignalSet};
+use hio_trait::{IoError, SignalDriver, SignalKind, SignalSet};
 
 use crate::error::SignalError;
 
@@ -116,7 +116,9 @@ impl<D: SignalDriver> Signal<D> {
   pub async fn recv(&mut self) -> Result<SignalKind, SignalError> {
     // The handle is only taken by `close` and `Drop`, both of which consume or
     // end the value, so a live watch always holds one.
-    let sig = self.sig.as_ref().expect("signal watch handle is present");
+    let Some(sig) = self.sig.as_ref() else {
+      return Err(SignalError::from(IoError::closed()));
+    };
     self
       .driver
       .signal_next(sig)
@@ -202,10 +204,9 @@ async fn wait_subset<D: SignalDriver>(
   };
   // The handle was just stored above and is only taken by `close`, which runs
   // after this await, so the slot is always present here.
-  let sig = guard
-    .sig
-    .as_ref()
-    .expect("one-shot watch handle is present");
+  let Some(sig) = guard.sig.as_ref() else {
+    return Err(SignalError::from(IoError::closed()));
+  };
   let next = driver.signal_next(sig).await;
   // Close first but report the delivery error first: a close failure must not
   // hide why the signal itself was not delivered.

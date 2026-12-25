@@ -10,20 +10,9 @@
 //! together, and neither the change list nor the event batch allocates once the
 //! loop has reached its steady state.
 
-#[cfg(test)]
-use std::time::Duration;
-
 #[cfg(feature = "signal")]
 use hio_posix::signal::POSIX_SUPPORTED;
-#[cfg(all(test, feature = "net"))]
-use hio_slab::ReadyKey;
 use hio_trait::SignalSet;
-#[cfg(test)]
-use hio_trait::{DriverCfg, IoDriver};
-#[cfg(test)]
-use libc::EVFILT_USER;
-#[cfg(all(test, feature = "net"))]
-use libc::EVFILT_WRITE;
 use libc::kevent64_s;
 
 /// Reserved high bit tagging `WatchDriver` tokens in `kevent64_s::udata`.
@@ -79,8 +68,6 @@ pub use driver::MacDriver;
 pub(crate) use event::submit_change_li;
 #[cfg(any(feature = "signal", feature = "watch", feature = "idle"))]
 pub(crate) use event::submit_change_sync_fd;
-#[cfg(all(test, any(feature = "net", feature = "watch", feature = "signal")))]
-pub(crate) use inner::DEFER;
 pub(crate) use inner::DriverInner;
 #[cfg(feature = "signal")]
 pub(crate) use inner::defer_signal_release;
@@ -89,15 +76,3 @@ pub(crate) use inner::{PendingReg, defer_release, defer_write_interest};
 #[cfg(feature = "watch")]
 pub(crate) use inner::{defer_mount_close, defer_watch_close};
 pub use platform::MacPlatform;
-
-#[cfg(test)]
-#[expect(
-  clippy::disallowed_types,
-  reason = "test helpers signal a parked loop from a spawned thread with a shared flag"
-)]
-#[expect(
-  clippy::disallowed_methods,
-  reason = "the wake test rings a parked loop from a spawned thread"
-)]
-#[path = "../tests/unit/kqueue.rs"]
-pub(crate) mod test;

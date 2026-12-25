@@ -88,14 +88,6 @@ impl WatchState {
     self.slot_li.is_empty()
   }
 
-  /// Empty watch table whose first handout starts at `r#gen`.
-  #[cfg(test)]
-  pub(super) fn with_gen(r#gen: u32) -> Self {
-    Self {
-      slot_li: GenSlab::with_gen(r#gen),
-    }
-  }
-
   /// Key encoded in a watch token, or `None` for a value that is not ours.
   #[inline]
   fn token_key(token: u64) -> Option<ReadyKey> {

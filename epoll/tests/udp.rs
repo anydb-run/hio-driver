@@ -1,3 +1,4 @@
+#![cfg(all(target_os = "linux", feature = "udp"))]
 #![cfg(not(miri))]
 
 //! The batched sender must hand the kernel an exclusive header slice.
@@ -8,9 +9,9 @@ use std::{
   slice,
 };
 
+use hio_epoll::EpollDriver;
+use hio_reactor::udp::{MsghdrX, UdpBatchHost};
 use libc::{AF_UNIX, SOCK_DGRAM, c_int, socketpair};
-
-use super::*;
 
 /// `sendmmsg` writes each message's trailing length back through the header, so
 /// the batch contract takes `&mut [MsghdrX]`; the write must land in the

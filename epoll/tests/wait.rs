@@ -305,3 +305,221 @@ fn dropping_a_loop_wakes_the_parked_waiters() {
     _ => panic!("a woken waiter must fail on the dead loop"),
   }
 }
+
+#[test]
+fn invalid_configuration_is_rejected() {
+  use hio_trait::{ErrorKind, PollMode};
+
+  let case_li = [
+    DriverCfg::new().with_sq_cap(0),
+    DriverCfg::new().with_cq_mult(0),
+    DriverCfg::new().with_poll_mode(PollMode::BusyPoll { us: 0 }),
+    DriverCfg::new().with_poll_mode(PollMode::SqPoll { idle_us: 0 }),
+    DriverCfg::new()
+      .with_poll_mode(PollMode::IoPoll)
+      .with_napi(true),
+  ];
+  for cfg in case_li {
+    let err = EpollPlatform::new_driver(&cfg)
+      .err()
+      .expect("a configuration the backend cannot honour must be rejected");
+    assert_eq!(
+      err.kind(),
+      ErrorKind::InvalidInput,
+      "wrong error for {cfg:?}: {err:?}"
+    );
+  }
+}
+
+#[test]
+fn unsupported_poll_modes_fall_back_to_interrupt() {
+  use hio_trait::{PollMode, SetupTier};
+
+  let base = DriverCfg::new()
+    .with_net_busy_poll_us(50)
+    .with_setup_tier(SetupTier::Portable);
+  let case_li = [
+    base
+      .with_poll_mode(PollMode::SqPoll { idle_us: 10 })
+      .with_napi(true),
+    base.with_poll_mode(PollMode::IoPoll),
+  ];
+  for cfg in case_li {
+    let (driver, _wake) = EpollPlatform::new_driver(&cfg).expect("loop");
+    let eff = driver.cfg();
+    assert_eq!(eff.poll_mode, PollMode::Interrupt);
+    assert!(!eff.napi);
+  }
+}
+
+#[test]
+fn supported_busy_poll_survives_normalization() {
+  use hio_trait::PollMode;
+
+  let cfg = DriverCfg::new()
+    .with_poll_mode(PollMode::BusyPoll { us: 20 })
+    .with_net_busy_poll_us(50);
+  let (driver, _wake) = EpollPlatform::new_driver(&cfg).expect("loop");
+  assert_eq!(driver.cfg().poll_mode, PollMode::BusyPoll { us: 20 });
+}
+
+#[test]
+fn capability_reports_ktls_with_the_stream_feature() {
+  let (driver, _wake) = EpollPlatform::new_driver(&DriverCfg::new()).expect("loop");
+  assert_eq!(
+    driver.cap().ktls,
+    cfg!(all(feature = "tcp", feature = "ktls"))
+  );
+}
+
+#[test]
+fn a_polling_turn_leaves_the_awake_flag_alone() {
+  use std::rc::{Rc, Weak};
+
+  use hio_epoll::EpollWake;
+  use hio_trait::{AuxDrain, RemoteWake};
+
+  struct WakeOnce {
+    wake: EpollWake,
+    fired: Cell<bool>,
+  }
+
+  impl AuxDrain for WakeOnce {
+    fn drain(&self) -> usize {
+      if self.fired.replace(true) {
+        return 0;
+      }
+      self.wake.wake().expect("wake");
+      1
+    }
+  }
+
+  let (driver, wake) = EpollPlatform::new_driver(&DriverCfg::new()).expect("loop");
+  let hook = Rc::new(WakeOnce {
+    wake: wake.clone(),
+    fired: Cell::new(false),
+  });
+  driver.register_aux_drain(Rc::downgrade(&hook) as Weak<dyn AuxDrain>);
+
+  let n = driver
+    .submit_wait(Some(Duration::ZERO))
+    .expect("a zero-timeout turn completes");
+  assert_eq!(
+    n, 0,
+    "a polling turn must not consume the wake descriptor it never waited on"
+  );
+  assert!(
+    driver.submit_wait(Some(Duration::from_millis(5))).is_ok(),
+    "pending wake completes the next blocking wait"
+  );
+}
+
+#[test]
+fn peer_half_close_keeps_a_writer_parked() {
+  use hio_reactor::{RD_EOF, SockReady, WR_READY};
+
+  let ready = SockReady::detached(Domain::V4, SockType::Stream);
+  ready.clear(WR_READY);
+  let mut cx = Context::from_waker(Waker::noop());
+  assert!(
+    ready
+      .poll_write(&mut cx, EpollDriver::WRITE_MASK)
+      .is_pending()
+  );
+  let mut waker_li = Vec::new();
+  ready.on_event(
+    ReadyEvent {
+      readable: false,
+      writable: false,
+      eof: true,
+      err: false,
+      hint: None,
+    },
+    EpollDriver::WRITE_MASK,
+    &mut waker_li,
+  );
+  assert!(ready.has(RD_EOF), "the half-close was not cached");
+  assert!(
+    !ready.has(EpollDriver::WRITE_MASK),
+    "a half-close satisfied a write"
+  );
+  assert!(waker_li.is_empty(), "a half-close woke a writer");
+  assert!(
+    ready
+      .poll_write(&mut cx, EpollDriver::WRITE_MASK)
+      .is_pending(),
+    "the writer was unparked by a half-close"
+  );
+}
+
+#[test]
+fn clear_mask_keeps_half_close_and_drops_stale_error() {
+  use hio_reactor::{RD_ASSUMED, RD_EOF, RD_ERR, RD_READY, SockReady, WR_READY};
+
+  let ready = SockReady::detached(Domain::V4, SockType::Stream);
+  let mut waker_li = Vec::new();
+  ready.on_event(
+    ReadyEvent {
+      readable: true,
+      writable: true,
+      eof: true,
+      err: true,
+      hint: None,
+    },
+    EpollDriver::WRITE_MASK,
+    &mut waker_li,
+  );
+  ready.clear(EpollDriver::CLEAR_READ);
+  assert!(ready.has(WR_READY), "the write bit must stay");
+  assert!(ready.has(RD_EOF), "the half-close must stay");
+  assert!(
+    !ready.has(RD_READY | RD_ASSUMED | RD_ERR),
+    "a read retry must drop the read bits and the stale error"
+  );
+  ready.on_event(
+    ReadyEvent {
+      readable: true,
+      writable: true,
+      eof: true,
+      err: true,
+      hint: None,
+    },
+    EpollDriver::WRITE_MASK,
+    &mut waker_li,
+  );
+  ready.clear(EpollDriver::CLEAR_WRITE);
+  assert!(ready.has(RD_EOF), "the half-close must stay");
+  assert!(
+    !ready.has(WR_READY | RD_ERR),
+    "a write retry must drop the write bit and the stale error"
+  );
+}
+
+#[test]
+fn foreign_park_operations_are_rejected() {
+  use std::io;
+
+  use hio_trait::NetDriver;
+
+  let (owner, _owner_wake) =
+    EpollPlatform::new_driver(&DriverCfg::new()).expect("create the owner driver");
+  let (other, _other_wake) =
+    EpollPlatform::new_driver(&DriverCfg::new()).expect("create the other driver");
+  let unbound = owner
+    .sock_open(Domain::V4, SockType::Stream, &SockCfg::new())
+    .expect("open a socket");
+  let sock = owner.sock_adopt(unbound).expect("adopt the socket");
+  let (sock, err) = match other.suspend_sock(sock) {
+    Ok(_) => panic!("a foreign suspend must be rejected"),
+    Err(rejected) => rejected,
+  };
+  assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+  let sock = owner
+    .resume_sock(sock)
+    .expect("the owning loop still resumes the handle");
+  let err = match other.resume_sock(sock) {
+    Ok(_) => panic!("a foreign resume must be rejected"),
+    Err(err) => err,
+  };
+  assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+}

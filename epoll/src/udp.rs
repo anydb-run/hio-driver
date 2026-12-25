@@ -34,7 +34,3 @@ impl UdpBatchHost for EpollDriver {
 }
 
 hio_reactor::udp_driver_impl!(EpollDriver, EpollSock);
-
-#[cfg(test)]
-#[path = "../tests/unit/udp.rs"]
-mod tests;

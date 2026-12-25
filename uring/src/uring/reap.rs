@@ -64,11 +64,11 @@ fn handle_orphan_cqe(
     // zero-copy view still reading it.
     let bgid = slot.aux();
     let flags = decode_cqe(cqe.flag);
-    let bid = flags.bid.expect("the buffer flag selected a block");
-    if let Some(pbuf) = pbuf_ring_li
-      .iter()
-      .filter_map(Weak::upgrade)
-      .find(|pbuf| pbuf.bgid() == bgid)
+    if let Some(bid) = flags.bid
+      && let Some(pbuf) = pbuf_ring_li
+        .iter()
+        .filter_map(Weak::upgrade)
+        .find(|pbuf| pbuf.bgid() == bgid)
     {
       pbuf.discard_completion(bid, cqe.res as usize, flags.buf_more);
     }

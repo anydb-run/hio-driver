@@ -8,7 +8,7 @@
 
 use std::{
   cell::RefCell,
-  mem::{size_of, zeroed},
+  mem::{ManuallyDrop, size_of, zeroed},
   ptr::null_mut,
 };
 
@@ -23,9 +23,6 @@ use crate::cancel::BoxRawGuard;
 ///
 /// A vector within this bound stages into the pooled slot without allocating.
 pub(crate) const IOV_BUF_LEN: usize = 8;
-
-/// Invariant message of a live message-slot guard.
-const TXT_SLOT_GUARD: &str = "a live guard owns its message slot";
 
 /// Kernel-visible metadata of one in-flight socket message.
 ///
@@ -101,7 +98,7 @@ thread_local! {
 ///
 /// The slot is held through a raw pointer, so moving this guard into an
 /// operation token never retags the allocation the kernel still writes into.
-pub(crate) struct MsgSlotGuard(Option<BoxRawGuard<MsgSlot>>);
+pub(crate) struct MsgSlotGuard(ManuallyDrop<BoxRawGuard<MsgSlot>>);
 
 impl MsgSlotGuard {
   /// Takes an idle slot, allocating one only when every slot is in flight.
@@ -111,34 +108,27 @@ impl MsgSlotGuard {
       .ok()
       .flatten()
       .unwrap_or_else(|| BoxRawGuard::new(MsgSlot::new()));
-    Self(Some(slot))
+    Self(ManuallyDrop::new(slot))
   }
 
   /// Writable address of the slot, which stays fixed while the guard lives.
   #[inline]
   pub(crate) fn as_mut_ptr(&mut self) -> *mut MsgSlot {
-    let Some(slot) = self.0.as_ref() else {
-      unreachable!("{}", TXT_SLOT_GUARD);
-    };
-    slot.as_mut_ptr()
+    self.0.as_mut_ptr()
   }
 
   /// Read-only address of the slot, which stays fixed while the guard lives.
   #[cfg(feature = "udp")]
   #[inline]
   pub(crate) fn as_ptr(&self) -> *const MsgSlot {
-    let Some(slot) = self.0.as_ref() else {
-      unreachable!("{}", TXT_SLOT_GUARD);
-    };
-    slot.as_ptr()
+    self.0.as_ptr()
   }
 }
 
 impl Drop for MsgSlotGuard {
   fn drop(&mut self) {
-    let Some(slot) = self.0.take() else {
-      return;
-    };
+    // SAFETY: `Drop` runs once when the guard is destroyed, and `self.0` is never read again.
+    let slot = unsafe { ManuallyDrop::take(&mut self.0) };
     // Clear the header pointers and the offered address length so no address of
     // the finished request survives into the next one. Writing through the raw
     // pointer reuses the slot in place, so no reference to it is created and the

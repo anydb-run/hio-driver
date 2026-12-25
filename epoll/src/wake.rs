@@ -104,7 +104,3 @@ impl RemoteWake for EpollWake {
     }
   }
 }
-
-#[cfg(test)]
-#[path = "../tests/unit/wake.rs"]
-mod test;

@@ -269,7 +269,10 @@ impl UringDriver {
     // Event-driven wait until in-flight operations drop `ref_cnt` back to 1.
     let mut sock_opt = Some(sock);
     poll_fn(|cx| {
-      let mut sock = sock_opt.take().expect("poll after completion");
+      let Some(mut sock) = sock_opt.take() else {
+        // Contract: Rust futures must not be polled after completion.
+        panic!("poll after completion");
+      };
       // Settle the receive before the descriptor can be taken: preserved
       // payload returns `WouldBlock`, an armed entry keeps waiting, and only a
       // quiet disarmed entry is dropped.

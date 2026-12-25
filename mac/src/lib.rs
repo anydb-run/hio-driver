@@ -6,7 +6,7 @@
 #[cfg(not(target_os = "macos"))]
 use hio_trait as _;
 
-#[cfg(any(target_os = "macos", test))]
+#[cfg(target_os = "macos")]
 mod tune;
 
 /// Native-platform gate for the backend implementation.

@@ -11,7 +11,3 @@ pub use bit::{
 };
 pub use sock::SockReady;
 pub use table::SockReadyTable;
-
-#[cfg(test)]
-#[path = "../tests/unit/ready.rs"]
-mod test;

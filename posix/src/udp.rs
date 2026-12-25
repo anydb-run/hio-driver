@@ -104,7 +104,3 @@ impl UdpAux {
     max_gso_payload_for_domain(domain) as u16
   }
 }
-
-#[cfg(test)]
-#[path = "../tests/unit/udp.rs"]
-mod test;

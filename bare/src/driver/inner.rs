@@ -77,9 +77,13 @@ impl BareQueues {
   pub(super) fn drain(&mut self, queue: BareQueue, out_li: &mut [BareSubmitItem]) -> usize {
     let idx = queue as usize;
     let n = self.boundary[idx].min(out_li.len());
-    for dst in &mut out_li[..n] {
+    for (done, dst) in out_li[..n].iter_mut().enumerate() {
       // The boundary proves this many entries are at the front of the ring.
-      *dst = self.buf[idx].pop_front().expect("bounded entry exists");
+      let Some(item) = self.buf[idx].pop_front() else {
+        self.boundary[idx] -= done;
+        return done;
+      };
+      *dst = item;
     }
     self.boundary[idx] -= n;
     n

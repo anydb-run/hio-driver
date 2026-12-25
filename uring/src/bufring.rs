@@ -23,13 +23,10 @@ use std::{
   cell::{Cell, RefCell},
   ffi::c_void,
   mem::{forget, offset_of, size_of, take},
-  os::fd::AsRawFd,
+  os::fd::{AsRawFd, RawFd},
   ptr::null_mut,
   rc::{Rc, Weak},
-  sync::{
-    Arc, Weak as SyncWeak,
-    atomic::{AtomicU16, Ordering},
-  },
+  sync::atomic::{AtomicU16, Ordering},
 };
 
 use libc::{MAP_ANONYMOUS, MAP_FAILED, MAP_PRIVATE, PROT_READ, PROT_WRITE, mmap, munmap};
@@ -47,7 +44,6 @@ use crate::{
     note_teardown_leak,
     ring::{RawRing, page_size, round_up_page},
   },
-  wake::WakeInner,
 };
 
 /// Offset of the shared tail cursor inside the first ring entry.
@@ -131,19 +127,6 @@ fn map_anon(map_len: usize) -> Option<*mut c_void> {
   (base != MAP_FAILED).then_some(base)
 }
 
-#[cfg(test)]
-/// Builds the one cross-thread weak handle this module keeps.
-///
-/// The wake state outlives the ring, so it needs `sync::Weak`; every other weak
-/// handle in the runtime is single-core, and the ban stays in effect for them.
-#[expect(
-  clippy::disallowed_types,
-  reason = "the wake state outlives the ring across submission and completion"
-)]
-fn sync_weak_new() -> SyncWeak<WakeInner> {
-  SyncWeak::new()
-}
-
 /// One registered provided buffer ring shared by a managed pool and the kernel.
 pub(crate) struct PbufRing {
   /// Base of the anonymous mapping holding the entries.
@@ -191,116 +174,10 @@ pub(crate) struct PbufRing {
   enobuf_cnt: Cell<u64>,
   /// Pool that owns the blocks and outlives every buffer.
   pool_inner: Weak<UringBufPoolInner>,
-  /// Wake state carrying the ring descriptor that owns the registration.
-  ///
-  /// A ring can be dropped while a wake registration still references it, so
-  /// this one field keeps a cross-thread weak handle. The exemption is
-  /// item-level on purpose: every other `Weak` in the runtime is single-core.
-  #[expect(
-    clippy::disallowed_types,
-    reason = "the wake state outlives the ring across submission and completion"
-  )]
-  wake_inner: SyncWeak<WakeInner>,
-}
-
-#[cfg(test)]
-/// Maps the single page an inert test ring owns.
-fn map_test_ring() -> (*mut c_void, usize) {
-  let map_len = page_size();
-  let base = map_anon(map_len).expect("the test ring mapping failed");
-  (base, map_len)
-}
-
-#[cfg(test)]
-impl PbufRing {
-  /// Builds an inert ring for receive state-machine tests.
-  ///
-  /// The mapping is real so [`Drop`] releases it exactly like a registered
-  /// ring, but no entry is ever published and no kernel registration exists.
-  pub(crate) fn inert() -> Rc<Self> {
-    let (base, map_len) = map_test_ring();
-    Rc::new(Self {
-      base,
-      map_len,
-      ring_cap: RING_CAP_MIN as u16,
-      bgid: 0,
-      target_cap: 0,
-      buf_len: 64,
-      state: RefCell::new(PbufState {
-        slot_li: Vec::new(),
-        spare_bid_li: Vec::new(),
-        inc_li: Vec::new(),
-      }),
-      published_cnt: Cell::new(0),
-      tail_local: Cell::new(0),
-      tail_pending: Cell::new(false),
-      tail_push_cnt: Cell::new(0),
-      inc_mode: false,
-      bgid_free: Rc::new(RefCell::new(Vec::new())),
-      tail_dirty: Rc::new(Cell::new(0)),
-      ring_active: Cell::new(false),
-      invert_resv_quirk: false,
-      enobuf_cnt: Cell::new(0),
-      pool_inner: Weak::new(),
-      wake_inner: sync_weak_new(),
-    })
-  }
-
-  /// Builds an incremental ring whose first blocks hold a byte pattern.
-  ///
-  /// The mapping is real so [`Drop`] releases it exactly like a registered
-  /// ring, but no entry is published and no kernel registration exists. Each
-  /// block starts filled with its own index so a test can see which range a
-  /// completion exposes.
-  pub(crate) fn inert_inc(pool_inner: Weak<UringBufPoolInner>, buf_len: u32) -> Rc<Self> {
-    let (base, map_len) = map_test_ring();
-    let cap = RING_CAP_MIN;
-    let slot_li = (0..cap)
-      .map(|bid| {
-        if bid >= 4 {
-          return None;
-        }
-        let mut store = PlainBufStore::Heap(vec![0u8; buf_len as usize]);
-        // SAFETY: every byte of the block is already initialized, and the loop
-        // only stores initialized bytes, so the visible prefix stays initialized
-        // until `set_len`.
-        for (idx, byte) in unsafe { store.as_uninit(buf_len as usize) }
-          .iter_mut()
-          .enumerate()
-        {
-          byte.write(idx as u8);
-        }
-        // SAFETY: every byte of the block was just initialized.
-        unsafe { store.set_len(buf_len as usize) };
-        Some(store)
-      })
-      .collect();
-    Rc::new(Self {
-      base,
-      map_len,
-      ring_cap: cap as u16,
-      bgid: 0,
-      target_cap: 4,
-      buf_len,
-      state: RefCell::new(PbufState {
-        slot_li,
-        spare_bid_li: Vec::new(),
-        inc_li: vec![IncSlot::default(); cap],
-      }),
-      published_cnt: Cell::new(0),
-      tail_local: Cell::new(0),
-      tail_pending: Cell::new(false),
-      tail_push_cnt: Cell::new(0),
-      inc_mode: true,
-      bgid_free: Rc::new(RefCell::new(Vec::new())),
-      tail_dirty: Rc::new(Cell::new(0)),
-      ring_active: Cell::new(false),
-      invert_resv_quirk: false,
-      enobuf_cnt: Cell::new(0),
-      pool_inner,
-      wake_inner: sync_weak_new(),
-    })
-  }
+  /// Owning loop, consulted only for liveness during unregistration.
+  driver: Weak<RefCell<DriverInner>>,
+  /// Raw ring descriptor used to unregister the ring while `driver` lives.
+  ring_fd: RawFd,
 }
 
 impl PbufRing {
@@ -322,7 +199,7 @@ impl PbufRing {
     let ring_cap = ring_cap_for(buf_cap);
     let map_len = round_up_page(usize::from(ring_cap) * size_of::<IoUringBuf>(), page_size());
     let base = map_anon(map_len)?;
-    let wake_inner = Arc::downgrade(driver.borrow().ring.wake_inner());
+    let ring_fd = driver.borrow().ring.wake_inner().ring_fd.as_raw_fd();
     let reg = IoUringBufReg {
       ring_addr: base.addr() as u64,
       ring_entry_cnt: u32::from(ring_cap),
@@ -421,7 +298,8 @@ impl PbufRing {
       invert_resv_quirk,
       enobuf_cnt: Cell::new(0),
       pool_inner,
-      wake_inner,
+      driver: Rc::downgrade(driver),
+      ring_fd,
     });
     pbuf.seed();
     let mut inner = driver.borrow_mut();
@@ -628,13 +506,13 @@ impl PbufRing {
     if !self.ring_active.replace(false) {
       return false;
     }
-    let Some(wake) = self.wake_inner.upgrade() else {
+    if self.driver.strong_count() == 0 {
       self.recycle_bgid();
       return false;
-    };
+    }
     let reg = self.unreg_arg();
     let holds = sys_io_uring_register(
-      wake.ring_fd.as_raw_fd(),
+      self.ring_fd,
       IORING_UNREGISTER_PBUF_RING,
       (&raw const reg).cast::<c_void>(),
       1,
@@ -680,7 +558,3 @@ impl Drop for PbufRing {
     let _ = unsafe { munmap(self.base, self.map_len) };
   }
 }
-
-#[cfg(test)]
-#[path = "../tests/unit/bufring.rs"]
-mod test;

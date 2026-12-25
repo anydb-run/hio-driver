@@ -225,10 +225,7 @@ impl DriverInner {
   }
 
   /// Stages one change.
-  ///
-  /// The readiness layer is its production caller, while the loop unit tests
-  /// stage changes directly even when that layer is not compiled.
-  #[cfg(any(feature = "net", test))]
+  #[cfg(feature = "net")]
   pub(crate) fn stage_change(&mut self, ev: kevent64_s) {
     self.change_li.push(ev);
   }

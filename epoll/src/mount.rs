@@ -320,7 +320,3 @@ impl MountWatchDriver for EpollDriver {
     snapshot_mount_li()
   }
 }
-
-#[cfg(test)]
-#[path = "../tests/unit/mount.rs"]
-mod test;

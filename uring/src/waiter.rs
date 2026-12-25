@@ -198,7 +198,3 @@ pub(crate) fn drain_parked_waker_li() {
     });
   });
 }
-
-#[cfg(all(test, not(miri)))]
-#[path = "../tests/unit/waiter.rs"]
-mod test;

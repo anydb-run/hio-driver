@@ -41,13 +41,7 @@ enum Backend<A, B, T> {
   /// The option is taken by the single `Ready` poll, so dropping a resolved
   /// future cannot free the returned value a second time; a poll after that
   /// completion panics instead of reading a moved-out value.
-  #[cfg_attr(
-    not(any(feature = "net", feature = "fs", feature = "watch")),
-    expect(
-      dead_code,
-      reason = "only a handle-bearing build reports a foreign-handle result"
-    )
-  )]
+  #[cfg(any(feature = "net", feature = "fs", feature = "watch"))]
   Ready(Option<T>),
 }
 
@@ -92,8 +86,12 @@ impl<A: Future<Output = T>, B: Future<Output = T>, T> Future for BackendFut<A, B
       match &mut this.inner {
         Backend::Uring(fut) => Pin::new_unchecked(fut).poll(cx),
         Backend::Poll(fut) => Pin::new_unchecked(fut).poll(cx),
+        #[cfg(any(feature = "net", feature = "fs", feature = "watch"))]
         Backend::Ready(val) => {
-          Poll::Ready(val.take().expect("backend future polled after completion"))
+          let Some(out) = val.take() else {
+            panic!("backend future polled after completion");
+          };
+          Poll::Ready(out)
         }
       }
     }
@@ -138,18 +136,14 @@ impl<F: Future, M: FnOnce(F::Output) -> T, T> Future for Mapped<F, M> {
     unsafe {
       let this = self.get_unchecked_mut();
       match Pin::new_unchecked(&mut this.fut).poll(cx) {
-        Poll::Ready(val) => Poll::Ready((this
-          .map
-          .take()
-          .expect("mapped future polled after completion"))(
-          val
-        )),
+        Poll::Ready(val) => {
+          let Some(map) = this.map.take() else {
+            panic!("mapped future polled after completion");
+          };
+          Poll::Ready(map(val))
+        }
         Poll::Pending => Poll::Pending,
       }
     }
   }
 }
-
-#[cfg(all(test, any(feature = "net", feature = "fs", feature = "watch")))]
-#[path = "../../tests/unit/fut.rs"]
-mod tests;

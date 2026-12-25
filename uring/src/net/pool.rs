@@ -7,6 +7,7 @@ use std::{
   io,
   mem::MaybeUninit,
   ops::Deref,
+  ptr::NonNull,
   rc::Rc,
   slice::{from_raw_parts, from_raw_parts_mut},
 };
@@ -50,22 +51,6 @@ pub(crate) struct UringBufPoolInner {
 }
 
 impl UringBufPoolInner {
-  /// Builds a pool with no loop behind it for provided-buffer view tests.
-  #[cfg(all(test, feature = "tcp"))]
-  pub(crate) fn inert(buf_cap: u16, buf_len: u32) -> Rc<Self> {
-    Rc::new(Self {
-      pool: BufPool::new(),
-      buf_cap,
-      buf_len,
-      live_cnt: Cell::new(0),
-      rent_li: RefCell::new(Vec::with_capacity(usize::from(buf_cap))),
-      free_li: RefCell::new(Vec::with_capacity(usize::from(buf_cap))),
-      driver: Weak::new(),
-      pbuf: RefCell::new(None),
-      pbuf_tried: Cell::new(false),
-    })
-  }
-
   /// Rents one plain block without counting it as handed to a caller.
   ///
   /// The zero-copy and provided-buffer paths own blocks before a caller sees
@@ -126,7 +111,7 @@ impl UringBufPoolInner {
   pub(crate) fn rent_uncapped(self: &Rc<Self>) -> UringManagedBuf {
     let store = self
       .alloc_plain_store()
-      .expect("a configured block length always maps to a size class");
+      .unwrap_or_else(|| PlainBufStore::Heap(Vec::with_capacity(self.buf_len as usize)));
     self.rent(BufStore::Plain(store), self.buf_len)
   }
 
@@ -216,12 +201,15 @@ impl UringBufPoolInner {
 
   /// Releases the block of rental `idx` and returns its slot to the free list.
   fn release(&self, idx: u32) {
-    let store = {
+    let Some(store) = ({
       let mut rent_li = self.rent_li.borrow_mut();
-      let slot = &mut rent_li[idx as usize];
+      let Some(slot) = rent_li.get_mut(idx as usize) else {
+        return;
+      };
       slot.max_len = 0;
-      // Every slot a live rental names holds its block until this release.
-      slot.store.take().expect("live rental slot")
+      slot.store.take()
+    }) else {
+      return;
     };
     self.free_li.borrow_mut().push(idx);
     self.live_cnt.set(self.live_cnt.get() - 1);
@@ -234,10 +222,9 @@ impl UringBufPoolInner {
   #[inline]
   fn rent_addr_len(&self, idx: u32) -> (*const u8, usize) {
     let rent_li = self.rent_li.borrow();
-    let store = rent_li[idx as usize]
-      .store
-      .as_ref()
-      .expect("live rental slot");
+    let Some(store) = rent_li.get(idx as usize).and_then(|s| s.store.as_ref()) else {
+      return (NonNull::<u8>::dangling().as_ptr(), 0);
+    };
     let init = store.as_slice();
     (init.as_ptr(), init.len())
   }
@@ -245,17 +232,20 @@ impl UringBufPoolInner {
   /// Writable capacity rental `idx` advertises.
   #[inline]
   fn rent_cap(&self, idx: u32) -> usize {
-    self.rent_li.borrow()[idx as usize].max_len as usize
+    self
+      .rent_li
+      .borrow()
+      .get(idx as usize)
+      .map_or(0, |slot| slot.max_len as usize)
   }
 
   /// Sets the visible length of rental `idx`.
   #[inline]
   fn rent_set_len(&self, idx: u32, len: usize) {
     let mut rent_li = self.rent_li.borrow_mut();
-    let store = rent_li[idx as usize]
-      .store
-      .as_mut()
-      .expect("live rental slot");
+    let Some(store) = rent_li.get_mut(idx as usize).and_then(|s| s.store.as_mut()) else {
+      return;
+    };
     // SAFETY: forwarded from the caller, who stays within the capacity that
     // `IoBufMut::buf_cap` advertises for this rental.
     unsafe { store.set_len(len) };
@@ -265,9 +255,13 @@ impl UringBufPoolInner {
   #[inline]
   fn rent_uninit_addr_len(&self, idx: u32) -> (*mut MaybeUninit<u8>, usize) {
     let mut rent_li = self.rent_li.borrow_mut();
-    let slot = &mut rent_li[idx as usize];
+    let Some(slot) = rent_li.get_mut(idx as usize) else {
+      return (NonNull::<MaybeUninit<u8>>::dangling().as_ptr(), 0);
+    };
     let len = slot.max_len as usize;
-    let store = slot.store.as_mut().expect("live rental slot");
+    let Some(store) = slot.store.as_mut() else {
+      return (NonNull::<MaybeUninit<u8>>::dangling().as_ptr(), 0);
+    };
     // SAFETY: only the base address of the writable view is read and the view
     // is dropped without a write, so the visible prefix stays initialized until
     // the next `set_len`.

@@ -15,7 +15,7 @@ use core::{
   any::Any,
   hint,
   marker::PhantomData,
-  mem,
+  mem::{self, replace},
   pin::Pin,
   sync::atomic::{AtomicBool, Ordering},
   task::{Context, Poll, Waker},
@@ -209,17 +209,17 @@ impl OffloadState {
   /// the waker the cancellation displaced, which the caller releases after the
   /// borrow ends.
   fn abandon<O: 'static>(&mut self, id: usize, owner: O) -> (Option<JobOutcome>, Option<Waker>) {
-    let (outcome, displaced, first_orphan) = {
-      let slot = self.slot_li[id].as_mut().expect("a live slot has an entry");
-      match slot.outcome.take() {
-        Some(outcome) => (Some(outcome), None, false),
-        None => {
-          let first_orphan = slot.orphan.is_none();
-          slot.orphan = Some(Box::new(owner));
-          // The cancelled future has no reader, so its waker leaves the slot
-          // with this call instead of dropping inside the borrow.
-          (None, slot.waker.take(), first_orphan)
-        }
+    let Some(slot) = self.slot_li.get_mut(id).and_then(Option::as_mut) else {
+      return (None, None);
+    };
+    let (outcome, displaced, first_orphan) = match slot.outcome.take() {
+      Some(outcome) => (Some(outcome), None, false),
+      None => {
+        let first_orphan = slot.orphan.is_none();
+        slot.orphan = Some(Box::new(owner));
+        // The cancelled future has no reader, so its waker leaves the slot
+        // with this call instead of dropping inside the borrow.
+        (None, slot.waker.take(), first_orphan)
       }
     };
     if outcome.is_some() {
@@ -242,17 +242,17 @@ impl OffloadState {
     waker_li: &mut Vec<Waker>,
     release_li: &mut Vec<Box<dyn Any>>,
   ) -> bool {
-    let orphan = {
-      let slot = self.slot_li[id].as_mut().expect("a live slot has an entry");
-      match slot.orphan.take() {
-        Some(orphan) => Some(orphan),
-        None => {
-          slot.outcome = Some(outcome);
-          if let Some(waker) = slot.waker.take() {
-            waker_li.push(waker);
-          }
-          return true;
+    let Some(slot) = self.slot_li.get_mut(id).and_then(Option::as_mut) else {
+      return false;
+    };
+    let orphan = match slot.orphan.take() {
+      Some(orphan) => Some(orphan),
+      None => {
+        slot.outcome = Some(outcome);
+        if let Some(waker) = slot.waker.take() {
+          waker_li.push(waker);
         }
+        return true;
       }
     };
     if let Some(orphan) = orphan {
@@ -454,7 +454,7 @@ impl Offload {
   }
 
   /// Slots a caller still owns.
-  #[cfg(any(test, feature = "test-support"))]
+  #[cfg(feature = "test-support")]
   #[inline]
   #[cfg(feature = "fs")]
   pub(crate) fn pending_cnt(&self) -> usize {
@@ -462,7 +462,7 @@ impl Offload {
   }
 
   /// Payloads of cancelled futures still waiting for their completion.
-  #[cfg(any(test, feature = "test-support"))]
+  #[cfg(feature = "test-support")]
   #[inline]
   #[cfg(feature = "fs")]
   pub(crate) fn orphan_cnt(&self) -> usize {
@@ -582,15 +582,23 @@ fn worker_loop(job_pipe: &JobPipe, done_tx: &SpscSeg<OffloadDone>, wake: &WinWak
 /// the completion, with the orphan entry that the loop releases afterwards, so
 /// a file handle or path the job needs stays alive across a cancellation.
 #[must_use = "dropping the future leaves the job running to completion"]
+/// Progress of one [`OffloadFuture`].
+enum OffloadState<O> {
+  /// Posting the job failed up front; the first poll hands the error and payload back.
+  PostErr { err: IoError, owner: O },
+  /// Job queued on the worker; the future holds the payload until completion.
+  Pending(O),
+  /// Resolved; the future must not be polled again.
+  Done,
+}
+
 struct OffloadFuture<T: 'static, O: 'static> {
   /// Worker the slot belongs to.
   offload: Rc<Offload>,
   /// Identifier of the reserved slot.
   id: usize,
-  /// Payload the caller keeps alive until the job completes.
-  owner: Option<O>,
-  /// Failure to hand the job to the worker, reported by the first poll.
-  post_err: Option<IoError>,
+  /// State-machine progress and caller payload.
+  state: OffloadState<O>,
   /// Result type rebuilt from the type-erased outcome.
   _result: PhantomData<fn() -> T>,
 }
@@ -599,11 +607,14 @@ impl<T: 'static, O: 'static> OffloadFuture<T, O> {
   /// Wraps one reserved slot.
   #[inline]
   fn new(offload: &Rc<Offload>, id: usize, owner: O, post_err: Option<IoError>) -> Self {
+    let state = match post_err {
+      Some(err) => OffloadState::PostErr { err, owner },
+      None => OffloadState::Pending(owner),
+    };
     Self {
       offload: Rc::clone(offload),
       id,
-      owner: Some(owner),
-      post_err,
+      state,
       _result: PhantomData,
     }
   }
@@ -618,32 +629,28 @@ impl<T: 'static, O: 'static> Future for OffloadFuture<T, O> {
 
   fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
     let this = self.get_mut();
-    if let Some(err) = this.post_err.take() {
-      let owner = this
-        .owner
-        .take()
-        .expect("an offload payload is handed back exactly once");
-      return Poll::Ready((Err(err), owner));
-    }
+    let owner = match replace(&mut this.state, OffloadState::Done) {
+      OffloadState::PostErr { err, owner } => return Poll::Ready((Err(err), owner)),
+      OffloadState::Pending(owner) => owner,
+      OffloadState::Done => panic!("an offload future is not polled after it completed"),
+    };
     let (outcome, displaced) = {
       let mut state = this.offload.state.borrow_mut();
       match state.take_outcome(this.id) {
         Some(outcome) => (Some(outcome), None),
         None if state.is_live(this.id) => (None, state.park_waker(this.id, cx.waker())),
-        // Only this future releases its slot, so a missing one means an
-        // invariant was broken rather than an outcome already handed back.
-        None => unreachable!("an offload future owns its slot until it completes"),
+        None => (
+          Some(Err(IoError::from(io::Error::other(TXT_WORKER_STOPPED)))),
+          None,
+        ),
       }
     };
     // The replaced waker is user code, so it leaves the state borrow first.
     drop(displaced);
     let Some(outcome) = outcome else {
+      this.state = OffloadState::Pending(owner);
       return Poll::Pending;
     };
-    let owner = this
-      .owner
-      .take()
-      .expect("an offload payload is handed back exactly once");
     let result = outcome.and_then(|value| {
       value
         .downcast::<T>()
@@ -656,12 +663,9 @@ impl<T: 'static, O: 'static> Future for OffloadFuture<T, O> {
 
 impl<T: 'static, O: 'static> Drop for OffloadFuture<T, O> {
   fn drop(&mut self) {
-    let Some(owner) = self.owner.take() else {
+    let OffloadState::Pending(owner) = replace(&mut self.state, OffloadState::Done) else {
       return;
     };
-    if self.post_err.is_some() {
-      return;
-    }
     // One borrow settles the slot: a ready outcome releases it here, while a
     // job still on the worker parks the payload until its completion drain.
     let (arrived, displaced) = self.offload.state.borrow_mut().abandon(self.id, owner);

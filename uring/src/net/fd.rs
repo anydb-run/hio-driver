@@ -110,20 +110,6 @@ impl SharedFd {
     forget(self);
     fd
   }
-
-  /// Builds a handle over a descriptor the test process leaves open.
-  ///
-  /// State-machine tests run without a loop, so the number has no slot to
-  /// release; the process owns it until it exits.
-  #[cfg(all(test, not(miri), any(feature = "tcp", feature = "uds")))]
-  pub(crate) fn from_test_fd(fd: OwnedFd) -> Self {
-    use std::os::fd::IntoRawFd;
-    Self {
-      driver: Weak::new(),
-      slot: NO_FD_SLOT,
-      raw: fd.into_raw_fd(),
-    }
-  }
 }
 
 impl Clone for SharedFd {

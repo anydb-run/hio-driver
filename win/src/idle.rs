@@ -429,24 +429,23 @@ fn drive_arm<'a>(
   ProbeStep::Ready(false)
 }
 
-/// Arms a fresh probe for `key`, stores its state and returns the waiter to wake.
-///
-/// The probe borrows the parked socket through the entry, so it cannot outlive
-/// the value whose cancellation handle it holds.
+/// Arms `probe` for `key`, stores its state and returns the waiter to wake.
 fn arm_slot<T>(
   driver: &WinDriver,
   set: &mut WinIdleSet<T>,
   key: SlabKey,
-) -> IoResult<Option<Waker>> {
+  probe: ZeroRecvProbe<'_>,
+) -> Option<Waker> {
   let WinIdleSet {
     slab,
     wake_page_li,
     wake,
   } = set;
-  let entry = slab.get_mut(key).expect("the slot was just inserted");
-  let probe = ZeroRecvProbe::arm(driver, &entry.handle.sock)?;
+  let Some(entry) = slab.get_mut(key) else {
+    return None;
+  };
   let waker = WinIdleSet::<T>::make_slot_waker(wake, wake_page_li, key);
-  Ok(match drive_arm(driver, &entry.handle.sock, probe, &waker) {
+  match drive_arm(driver, &entry.handle.sock, probe, &waker) {
     ProbeStep::Pending(slot_key) => {
       entry.handle.set_probe_slot(slot_key);
       None
@@ -455,7 +454,7 @@ fn arm_slot<T>(
       entry.handle.set_ready(hup);
       wake.borrow_mut().enqueue(key)
     }
-  })
+  }
 }
 
 /// Maps the opaque contract key back to its generation-checked slab slot.
@@ -491,22 +490,15 @@ impl IdlePollDriver for WinDriver {
     sock: Self::Sock,
     meta: T,
   ) -> IdleParkResult<(Self::Sock, T)> {
+    let probe = match ZeroRecvProbe::arm(self, &sock) {
+      Ok(probe) => probe,
+      Err(err) => return Err(((sock, meta), err)),
+    };
     let key = set.slab.insert(ParkedWin {
       handle: ParkedHandle::new(sock),
       user: meta,
     });
-    // The probe is armed from the parked entry so its borrow cannot outlive the
-    // socket it cancels; a refusal rolls the fresh slot back.
-    let waiter = match arm_slot(self, set, key) {
-      Ok(waiter) => waiter,
-      Err(err) => {
-        set.clear_slot_waker(key);
-        set.wake.borrow_mut().clear_queued(key.idx as usize);
-        let ParkedWin { handle, user } = set.slab.remove(key).expect("the slot was just inserted");
-        return Err(((handle.into_sock(), user), err));
-      }
-    };
-    if let Some(waiter) = waiter {
+    if let Some(waiter) = arm_slot(self, set, key, probe) {
       waiter.wake();
     }
     Ok(IdleKey::from_u64(key.encode()))

@@ -23,7 +23,7 @@ use hio_reactor::{ReactorHost, ReactorInner};
 use hio_slab::ReadyKey;
 #[cfg(any(feature = "fs", feature = "watch"))]
 use hio_trait::IoDriver;
-use hio_trait::{AuxDrain, DriverCfg, IoError, IoResult};
+use hio_trait::{AuxDrain, DriverCfg, ErrorKind, IoError, IoResult};
 #[cfg(feature = "net")]
 use ihash::{HashMap, HashMapExt};
 #[cfg(feature = "watch")]
@@ -273,7 +273,10 @@ impl MacDriver {
     // `OnceCell::get_or_try_init` is newer than the MSRV, so the cell is
     // filled here and the stored value is handed back below.
     let _ = self.fs_pool.set(pool);
-    Ok(self.fs_pool.get().expect("the disk pool was just stored"))
+    self
+      .fs_pool
+      .get()
+      .ok_or_else(|| IoError::new(ErrorKind::Other))
   }
 
   /// Registers an idle drain owned by this loop.

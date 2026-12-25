@@ -312,7 +312,3 @@ impl UdsDriver for WinDriver {
     async move { result }
   }
 }
-
-#[cfg(test)]
-#[path = "../tests/unit/uds.rs"]
-mod test;

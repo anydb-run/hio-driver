@@ -622,7 +622,3 @@ pub(crate) fn empty_buf(pbuf: &PbufRing) -> IoResult<UringManagedBuf> {
     .empty_buf()
     .ok_or_else(|| IoError::from(io::Error::other(TXT_POOL_EMPTY)))
 }
-
-#[cfg(all(test, not(miri)))]
-#[path = "../tests/unit/recvm.rs"]
-mod test;

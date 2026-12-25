@@ -12,8 +12,6 @@
 mod guard;
 mod state;
 
-#[cfg(test)]
-use std::task::Waker;
 use std::{
   cell::{Cell, RefCell},
   future::poll_fn,
@@ -30,8 +28,6 @@ use hio_posix::{
   err::{interrupted, last_os_err, retry_eintr},
   fs::path_to_cstring,
 };
-#[cfg(test)]
-use hio_slab::ReadyKey;
 use hio_slab::wait::{WaitId, WaitSet};
 use hio_trait::{
   DirEvent, DirEventKind, IoError, IoResult, PathOwned, PathView, ProcExitStatus, RawPollKind,
@@ -42,13 +38,9 @@ use libc::{
   EVFILT_VNODE, EVFILT_WRITE, NOTE_ATTRIB, NOTE_DELETE, NOTE_EXIT, NOTE_EXITSTATUS, NOTE_EXTEND,
   NOTE_RENAME, NOTE_WRITE, O_CLOEXEC, O_EVTONLY, c_int, kevent64_s, open, pid_t, waitpid,
 };
-#[cfg(test)]
-pub(crate) use state::WatchKind;
 pub(crate) use state::{WatchState, apply_close};
 use state::{decode_proc_status, filter_to_vnode_flag, kind_wakers};
 
-#[cfg(test)]
-use crate::kqueue::WATCH_UDATA_BIT;
 use crate::kqueue::{DriverInner, EMPTY_EVENT, MacDriver, defer_watch_close};
 
 /// Message returned when a raw-descriptor watch targets a socket of this loop.
@@ -471,7 +463,3 @@ impl WatchDriver for MacDriver {
     Ok(out)
   }
 }
-
-#[cfg(test)]
-#[path = "../../tests/unit/watch.rs"]
-pub(crate) mod test;

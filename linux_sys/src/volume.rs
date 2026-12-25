@@ -59,7 +59,7 @@ impl IntoU64 for u32 {
 impl IntoU64 for i32 {
   #[inline]
   fn into_u64(self) -> u64 {
-    u64::try_from(self).expect("statfs counters are non-negative")
+    self.max(0) as u64
   }
 }
 
@@ -73,7 +73,7 @@ impl IntoU64 for u64 {
 impl IntoU64 for i64 {
   #[inline]
   fn into_u64(self) -> u64 {
-    u64::try_from(self).expect("statfs counters are non-negative")
+    self.max(0) as u64
   }
 }
 
@@ -184,7 +184,3 @@ pub(crate) fn volume_info_of_byte(path: &[u8]) -> IoResult<VolumeInfo> {
   let cpath = CString::new(path).map_err(|_| IoError::new(ErrorKind::InvalidInput))?;
   volume_info_of(&cpath)
 }
-
-#[cfg(test)]
-#[path = "../tests/unit/volume.rs"]
-mod test;

@@ -306,35 +306,37 @@ impl Sqe {
     sqe
   }
 
-  /// Prepares a splice from `fd_in` to `fd_out` with `splice_flag`.
-  ///
-  /// Either endpoint must be a pipe; a negative offset means the descriptor's
-  /// current file position is used and advanced.
+  /// Parameters of one kernel `splice` request.
   #[cfg(all(feature = "fs", feature = "tcp"))]
-  #[expect(
-    clippy::too_many_arguments,
-    reason = "mirrors the io_uring splice entry one kernel field at a time"
-  )]
-  #[inline]
-  pub(crate) const fn prep_splice(
-    fd_in: RawFd,
-    off_in: i64,
-    fd_out: RawFd,
-    off_out: i64,
-    len: u32,
-    splice_flag: u32,
-    user_data: u64,
-  ) -> Self {
+  pub(crate) fn prep_splice(spec: SpliceSpec, user_data: u64) -> Self {
     Self {
       opcode: op_code::OP_SPLICE,
-      fd: fd_out,
-      addr: off_in as u64,
-      len,
-      off: off_out as u64,
-      op_flag: splice_flag,
-      splice_fd_in: fd_in as u32,
+      fd: spec.fd_out,
+      addr: spec.off_in as u64,
+      len: spec.len,
+      off: spec.off_out as u64,
+      op_flag: spec.splice_flag,
+      splice_fd_in: spec.fd_in as u32,
       user_data,
       ..Self::zeroed()
     }
   }
+}
+
+/// Descriptors, offsets, byte count and flags for [`Sqe::prep_splice`].
+#[cfg(all(feature = "fs", feature = "tcp"))]
+#[derive(Clone, Copy)]
+pub(crate) struct SpliceSpec {
+  /// Source descriptor.
+  pub(crate) fd_in: RawFd,
+  /// Source offset, or negative to advance the file position.
+  pub(crate) off_in: i64,
+  /// Destination descriptor.
+  pub(crate) fd_out: RawFd,
+  /// Destination offset, or negative to advance the file position.
+  pub(crate) off_out: i64,
+  /// Byte count requested.
+  pub(crate) len: u32,
+  /// Kernel `SPLICE_F_*` flags.
+  pub(crate) splice_flag: u32,
 }

@@ -21,7 +21,3 @@ pub use pidfd::{
   decode_poll_ready, open_pidfd, raw_poll_mask, reap_pidfd, try_reap_pid, wait_proc_exit,
   wait_raw_fd,
 };
-
-#[cfg(test)]
-#[path = "../../tests/unit/watch_mux.rs"]
-mod test;

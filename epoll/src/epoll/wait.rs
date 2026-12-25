@@ -39,12 +39,10 @@ impl EpollDriver {
       queue.drain_owner_if(
         &me,
         |op| matches!(op, DeferOp::Watch { .. }),
-        |op| match op {
-          DeferOp::Watch { token, fd } => {
+        |op| {
+          if let DeferOp::Watch { token, fd } = op {
             apply_watch_release(&mut inner, token, fd, &mut released_waker_li);
           }
-          // The predicate above accepts only watch releases.
-          _ => unreachable!(),
         },
       );
     });
@@ -100,7 +98,7 @@ impl EpollDriver {
                   Err(err) => {
                     ready.mark_write_disarmed();
                     ready.note_interest_error(
-                      err.raw_os_error().expect("epoll_ctl error carries errno"),
+                      err.raw_os_error().unwrap_or(libc::EIO),
                       &mut deferred_waker_li,
                     );
                   }

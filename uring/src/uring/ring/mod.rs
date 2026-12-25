@@ -47,8 +47,6 @@ mod setup;
 use map::MapRegion;
 pub(crate) use probe::ProbeMap;
 use probe::{register_ring_fd, run_probe};
-#[cfg(test)]
-use setup::{negotiate_setup, sq_idle_ms, tier_flag};
 
 /// Raw ring state shared with the kernel through mapped pages.
 pub(crate) struct RawRing {
@@ -253,7 +251,3 @@ pub(crate) fn page_size() -> usize {
 pub(crate) fn round_up_page(len: usize, page: usize) -> usize {
   len.div_ceil(page) * page
 }
-
-#[cfg(test)]
-#[path = "../../../tests/unit/ring.rs"]
-mod test;

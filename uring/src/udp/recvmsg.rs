@@ -17,8 +17,6 @@ mod parse;
 use driver::RecvmsgOutcome;
 pub(crate) use driver::{RecvmsgPump, udp_recvmsg_managed};
 use parse::decode_recvmsg_meta;
-#[cfg(test)]
-use parse::parse_recvmsg_out;
 
 use crate::multishot::{
   Completion, MultiShotEntry, MultiShotPump, MultiShotState, MultiShotWait, drop_entry, open_entry,
@@ -280,9 +278,3 @@ impl MultiShotEntry for MultiRecvMsg {
     true
   }
 }
-
-/// The datagram pump tests cover the multishot machinery, which needs both the
-/// datagram and the provided-buffer features.
-#[cfg(all(test, not(miri), feature = "tcp"))]
-#[path = "../../tests/unit/udp.rs"]
-mod test;

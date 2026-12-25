@@ -116,9 +116,12 @@ fn parse_bulk_batch(buf: &[u8], count: usize, out_li: &mut Vec<BulkDirEntry>) ->
       )));
     }
     let entry = &buf[entry_off..entry_off + entry_len];
-    // `entry_len >= BULK_ENTRY_HEAD_BYTE` above proves both words are present.
-    let ret_common = read_u32_ne(entry, 4).expect("entry head covers the common attr word");
-    let ret_file = read_u32_ne(entry, 16).expect("entry head covers the file attr word");
+    let (Some(ret_common), Some(ret_file)) = (read_u32_ne(entry, 4), read_u32_ne(entry, 16)) else {
+      return Err(IoError::from(io::Error::new(
+        io::ErrorKind::InvalidData,
+        "truncated getattrlistbulk entry head",
+      )));
+    };
     let mut cur = BULK_ENTRY_HEAD_BYTE;
 
     // The name bytes land in their one heap allocation directly, so no

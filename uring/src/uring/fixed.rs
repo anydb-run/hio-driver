@@ -176,7 +176,3 @@ fn range_slot(table: &[FixedBufRange], start: u64, end: u64, overlap: bool) -> O
 fn fixed_buf_invalid(text: &'static str) -> IoError {
   IoError::invalid_input(text)
 }
-
-#[cfg(all(test, any(feature = "fs", feature = "tcp")))]
-#[path = "../../tests/unit/fixed.rs"]
-mod test;

@@ -248,7 +248,7 @@ pub fn inotify_mux(cell: &OnceCell<Rc<InotifyMux>>) -> IoResult<&Rc<InotifyMux>>
   }
   let mux = Rc::new(InotifyMux::open()?);
   let _ = cell.set(mux);
-  Ok(cell.get().expect("the inotify mux was just stored"))
+  cell.get().ok_or_else(|| IoError::new(ErrorKind::Other))
 }
 
 impl InotifyMux {

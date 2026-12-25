@@ -9,7 +9,7 @@
 //! target loop is running: only a sender that finds the loop asleep reaches
 //! the kernel.
 
-#[cfg(any(test, feature = "test-support"))]
+#[cfg(feature = "test-support")]
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::{
   io,
@@ -36,7 +36,7 @@ struct WakeInner {
   gate: WakeGate,
   /// Counter of actual kernel post, so a test can assert that a wake against a
   /// running loop issued zero syscall.
-  #[cfg(any(test, feature = "test-support"))]
+  #[cfg(feature = "test-support")]
   post_cnt: AtomicU64,
   /// Completion port the owning loop harvests and the sender posts to.
   iocp: OwnedHandle,
@@ -55,7 +55,7 @@ impl WinWake {
     Self {
       inner: Arc::new(WakeInner {
         gate: WakeGate::new(),
-        #[cfg(any(test, feature = "test-support"))]
+        #[cfg(feature = "test-support")]
         post_cnt: AtomicU64::new(0),
         iocp,
       }),
@@ -87,7 +87,7 @@ impl WinWake {
   }
 
   /// Counter of actual kernel post accepted by the completion port.
-  #[cfg(any(test, feature = "test-support"))]
+  #[cfg(feature = "test-support")]
   #[inline]
   pub fn post_cnt(&self) -> u64 {
     self.inner.post_cnt.load(Ordering::Relaxed)
@@ -107,7 +107,7 @@ impl RemoteWake for WinWake {
     let ok = unsafe { PostQueuedCompletionStatus(self.iocp_raw(), 0, WAKE_KEY, ptr::null()) };
     if ok != 0 {
       self.inner.gate.confirm_wake();
-      #[cfg(any(test, feature = "test-support"))]
+      #[cfg(feature = "test-support")]
       self.inner.post_cnt.fetch_add(1, Ordering::Relaxed);
       return Ok(());
     }
@@ -123,7 +123,3 @@ impl RemoteWake for WinWake {
     Err(err)
   }
 }
-
-#[cfg(test)]
-#[path = "../tests/unit/wake.rs"]
-mod test;

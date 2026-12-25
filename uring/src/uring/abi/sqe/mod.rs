@@ -310,3 +310,5 @@ impl Sqe {
 mod fs;
 #[cfg(any(feature = "tcp", feature = "udp", feature = "uds", feature = "net"))]
 mod net;
+#[cfg(all(feature = "fs", feature = "tcp"))]
+pub(crate) use net::SpliceSpec;

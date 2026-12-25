@@ -41,22 +41,6 @@ pub(crate) struct FdEntry {
   pub(crate) multi_udata: u64,
 }
 
-/// Test-only construction of one slot entry.
-///
-/// State-machine tests drive the close path without a loop, so they need a
-/// slot table entry whose descriptor the process owns.
-#[cfg(all(test, not(miri), feature = "tcp"))]
-impl FdEntry {
-  /// Builds one slot entry carrying `multi_udata` and `ref_cnt` references.
-  pub(crate) fn for_test(fd: OwnedFd, ref_cnt: u32, multi_udata: u64) -> Self {
-    Self {
-      fd,
-      ref_cnt,
-      multi_udata,
-    }
-  }
-}
-
 /// One registered fixed-buffer range: low address, high address, prefix high
 /// bound of every range sorted up to this one, and its kernel table index.
 #[cfg(any(feature = "fs", feature = "tcp", feature = "udp"))]

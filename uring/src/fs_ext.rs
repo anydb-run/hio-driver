@@ -4,6 +4,7 @@
 //! raw fd adoption, advisory locking, links and fixed-buffer I/O).
 
 use std::{
+  cell::RefCell,
   future::Future,
   mem::MaybeUninit,
   os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd},
@@ -29,7 +30,7 @@ use crate::{
   cancel::{CTX_BYTE_CNT, OpFuture, UringOp, res_len},
   fs::{FAST_IOV_CNT, UringFile, WriteMode},
   uring::{
-    UringDriver,
+    DriverInner, UringDriver,
     abi::{IORING_FEAT_SUBMIT_STABLE, Sqe, op_code},
   },
   vecio::{FileFd, FileReadVecOp, FileWriteVecOp},
@@ -68,8 +69,10 @@ impl<const WRITE: bool> UringOp for FixedIoAtOp<WRITE> {
     }
   }
 
-  fn submit(
+  fn submit_in(
     self,
+    _driver: &Rc<RefCell<DriverInner>>,
+    _inner: &mut DriverInner,
     key: SlotKey,
     _slot_ctx_ptr: *mut [MaybeUninit<u8>; CTX_BYTE_CNT],
   ) -> (Sqe, Self::Raw) {

@@ -1,6 +1,6 @@
 //! Loop-side mount watch table.
 
-#[cfg(any(test, feature = "test-support"))]
+#[cfg(feature = "test-support")]
 use std::{cell::Cell, rc::Rc};
 use std::{sync::atomic::Ordering as AtomicOrdering, task::Waker};
 
@@ -45,7 +45,7 @@ pub(crate) struct MountState {
   ///
   /// A test-support probe reads it from a parked waker destructor to pin the
   /// close order: the registration must be gone before any user waker drops.
-  #[cfg(any(test, feature = "test-support"))]
+  #[cfg(feature = "test-support")]
   unregister_cnt: Rc<Cell<u64>>,
 }
 
@@ -58,7 +58,7 @@ impl MountState {
       generation: 0,
       post_seen: 0,
       lost_seen: 0,
-      #[cfg(any(test, feature = "test-support"))]
+      #[cfg(feature = "test-support")]
       unregister_cnt: Rc::new(Cell::new(0)),
     }
   }
@@ -66,9 +66,9 @@ impl MountState {
   /// Opens the volume notification when this is the first watch.
   pub(super) fn ensure_notify(&mut self, iocp: HANDLE) -> IoResult<()> {
     if self.notify.is_none() {
-      #[cfg(any(test, feature = "test-support"))]
+      #[cfg(feature = "test-support")]
       let notify = MountNotify::open(iocp, Rc::clone(&self.unregister_cnt))?;
-      #[cfg(not(any(test, feature = "test-support")))]
+      #[cfg(not(feature = "test-support"))]
       let notify = MountNotify::open(iocp)?;
       self.notify = Some(notify);
       self.post_seen = 0;
@@ -125,21 +125,21 @@ impl MountState {
   }
 
   /// Open watch handles this loop owns.
-  #[cfg(any(test, feature = "test-support"))]
+  #[cfg(feature = "test-support")]
   #[inline]
   pub(super) fn watch_cnt(&self) -> usize {
     self.slab.len()
   }
 
   /// Whether this loop holds a live volume notification registration.
-  #[cfg(any(test, feature = "test-support"))]
+  #[cfg(feature = "test-support")]
   #[inline]
   pub(super) fn is_active(&self) -> bool {
     self.notify.is_some()
   }
 
   /// Notification registrations this loop unregistered so far.
-  #[cfg(any(test, feature = "test-support"))]
+  #[cfg(feature = "test-support")]
   #[inline]
   pub(super) fn unregister_cnt(&self) -> u64 {
     self.unregister_cnt.get()

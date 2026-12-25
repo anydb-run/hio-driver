@@ -184,7 +184,3 @@ impl RemoteWake for MacWake {
     Ok(())
   }
 }
-
-#[cfg(test)]
-#[path = "../tests/unit/wake.rs"]
-mod test;

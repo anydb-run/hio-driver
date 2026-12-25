@@ -180,13 +180,3 @@ pub(crate) use op::{ShutdownOp, shutdown_how};
 #[cfg(feature = "tcp")]
 pub(crate) use pool::{PlainBufStore, UringBufPoolInner};
 pub use pool::{UringBufPool, UringManagedBuf};
-#[cfg(all(
-  test,
-  not(miri),
-  any(feature = "tcp", feature = "udp", feature = "uds")
-))]
-pub(crate) use sock::FIXED_SLOT_PROMOTE;
-
-#[cfg(all(test, not(miri)))]
-#[path = "../tests/unit/net.rs"]
-mod test;

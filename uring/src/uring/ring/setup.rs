@@ -131,7 +131,9 @@ pub(super) fn negotiate_setup<T>(
             }
           }
         }
-        return Err(last_err.expect("every IOPOLL setup candidate was rejected"));
+        return Err(
+          last_err.unwrap_or_else(|| IoError::from(io::Error::from_raw_os_error(libc::EINVAL))),
+        );
       }
       // Explicit setup tier with IOPOLL: never downgrade tier or poll mode.
       let flag = tier_flag(cfg.setup_tier) | geometry | submit_all | poll_flag;
@@ -159,7 +161,9 @@ pub(super) fn negotiate_setup<T>(
           }
         }
       }
-      return Err(last_err.expect("every SQPOLL setup candidate was rejected"));
+      return Err(
+        last_err.unwrap_or_else(|| IoError::from(io::Error::from_raw_os_error(libc::EINVAL))),
+      );
     }
     // Explicit setup tier with SQPOLL: never downgrade tier or poll mode.
     let base = match cfg.setup_tier {
@@ -212,7 +216,7 @@ pub(super) fn negotiate_setup<T>(
       Err(err) => last_err = Some(err),
     }
   }
-  Err(last_err.expect("every ring setup candidate was rejected"))
+  Err(last_err.unwrap_or_else(|| IoError::from(io::Error::from_raw_os_error(libc::EINVAL))))
 }
 
 impl RawRing {

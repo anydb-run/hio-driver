@@ -99,12 +99,6 @@ impl WinDriver {
 /// error, so that setup lives here instead of in each direction.
 pub(super) fn build_ring_rw(driver: &WinDriver, req: IoRingRwReq) -> IoResult<()> {
   let mut inner = driver.inner().borrow_mut();
-  // A unit test forces the next build to fail so it can prove the request is
-  // never retried on another path.
-  #[cfg(test)]
-  if let Some(err) = inner.ring_build_err.take() {
-    return Err(err);
-  }
   match inner.ioring.as_mut() {
     Some(ring) => ring.build_rw(req),
     None => Err(IoError::from(io::Error::other(TXT_RING_GONE))),

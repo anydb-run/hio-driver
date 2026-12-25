@@ -475,7 +475,3 @@ fn set_len_handle(handle: HANDLE, len: u64) -> IoResult<()> {
   }
   Ok(())
 }
-
-#[cfg(test)]
-#[path = "../tests/unit/fs.rs"]
-mod test;

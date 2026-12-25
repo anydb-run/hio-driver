@@ -14,9 +14,11 @@
 
 use std::{fs, path::Path, ptr::null_mut, slice::from_ref, thread};
 
-use hio_linux::tune::{bind_local_numa, cgroup_cpu_quota, confine_eff_cpu};
-use hio_linux_sys::topo::LinuxTopo;
-use hio_trait::Topology;
+use hio_linux::tune::{
+  bind_local_numa, cgroup_cpu_quota, confine_eff_cpu, eff_cpu_li, probe_eff_cpu_li,
+};
+use hio_linux_sys::topo::{LinuxTopo, probe_cpu_li};
+use hio_trait::{CoreKind, Topology};
 use libc::{MPOL_PREFERRED, SYS_get_mempolicy, c_int, c_ulong, syscall};
 
 /// Words of a NUMA node mask.
@@ -159,4 +161,57 @@ fn the_numa_binding_only_reports_success_when_the_policy_sticks() {
   })
   .join()
   .expect("the NUMA probe thread panicked");
+}
+
+#[test]
+fn the_core_list_matches_the_allowed_snapshot() {
+  let topo = LinuxTopo::probe().expect("topology probe failed");
+  let allowed_li = topo.allowed_cpu_li();
+  let Ok(cpu_li) = probe_cpu_li() else {
+    return;
+  };
+  assert_eq!(
+    cpu_li.len(),
+    allowed_li.len(),
+    "the classification covers exactly the allowed CPUs"
+  );
+  let id_li: Vec<u16> = cpu_li.iter().map(|cpu| cpu.id).collect();
+  let want_li: Vec<u16> = allowed_li.iter().map(|cpu| cpu.id).collect();
+  assert_eq!(id_li, want_li, "the classification keeps CPU id order");
+
+  let cap_li: Vec<Option<u32>> = allowed_li
+    .iter()
+    .map(|cpu| {
+      fs::read_to_string(format!(
+        "/sys/devices/system/cpu/cpu{}/cpu_capacity",
+        cpu.id
+      ))
+      .ok()
+      .and_then(|txt| txt.trim().parse().ok())
+    })
+    .collect();
+  let max_cap = cap_li.iter().flatten().copied().max();
+  let uniform = cap_li.iter().all(|cap| *cap == max_cap || cap.is_none());
+  let hybrid = Path::new("/sys/devices/cpu_atom/cpus").exists()
+    || Path::new("/sys/devices/cpu_core/cpus").exists();
+  if uniform && !hybrid {
+    assert!(
+      cpu_li.iter().all(|cpu| cpu.kind == CoreKind::Perf),
+      "a non-hybrid machine must report every core as performance"
+    );
+  }
+}
+
+#[test]
+fn a_probe_and_a_snapshot_select_the_same_eff_cores() {
+  let topo = LinuxTopo::probe().expect("topology probe failed");
+  let snapshot_li: Vec<u16> = eff_cpu_li(topo.allowed_cpu_li())
+    .iter()
+    .map(|cpu| cpu.id)
+    .collect();
+  let probed_li: Vec<u16> = probe_eff_cpu_li().iter().map(|cpu| cpu.id).collect();
+  assert_eq!(
+    snapshot_li, probed_li,
+    "a snapshot and a fresh probe must select the same efficiency cores"
+  );
 }

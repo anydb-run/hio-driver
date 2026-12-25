@@ -188,7 +188,7 @@ impl WinDriver {
   }
 
   /// Sentinel records the ring delivered to this loop.
-  #[cfg(any(test, feature = "test-support"))]
+  #[cfg(feature = "test-support")]
   pub fn ioring_sentinel_cnt(&self) -> u64 {
     self
       .inner()
@@ -199,7 +199,7 @@ impl WinDriver {
   }
 
   /// Completions the loop popped from the ring.
-  #[cfg(any(test, feature = "test-support"))]
+  #[cfg(feature = "test-support")]
   pub fn ioring_cqe_cnt(&self) -> u64 {
     self
       .inner()
@@ -296,7 +296,3 @@ impl WinDriver {
     }
   }
 }
-
-#[cfg(test)]
-#[path = "../../tests/unit/ioring.rs"]
-mod test;

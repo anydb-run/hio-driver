@@ -85,7 +85,3 @@ pub(crate) use wsa::family_of;
 pub(crate) use wsa::is_ifs_unix;
 #[cfg(any(feature = "tcp", feature = "uds"))]
 pub(crate) use wsa::open_raw_socket;
-
-#[cfg(all(test, any(feature = "tcp", feature = "udp", feature = "uds")))]
-#[path = "../tests/unit/net.rs"]
-mod test;

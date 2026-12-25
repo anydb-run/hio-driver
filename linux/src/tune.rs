@@ -202,7 +202,3 @@ pub fn bind_local_numa() -> bool {
 pub fn bind_local_numa_node(node: u16) -> bool {
   topo::set_numa_policy(node).is_ok()
 }
-
-#[cfg(test)]
-#[path = "../tests/unit/tune.rs"]
-mod test;

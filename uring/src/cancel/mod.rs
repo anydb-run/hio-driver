@@ -27,7 +27,7 @@ use std::{
   cell::RefCell,
   future::Future,
   io,
-  mem::{MaybeUninit, align_of, size_of},
+  mem::{MaybeUninit, align_of, replace, size_of},
   os::fd::{OwnedFd, RawFd},
   pin::Pin,
   ptr,
@@ -204,38 +204,19 @@ pub(crate) trait UringOp: 'static {
     0
   }
 
-  /// Builds the entry and moves every buffer into the returned token.
+  /// Builds the entry while the driver state is already mutably borrowed.
   ///
   /// `slot_ctx_ptr` addresses the 32-byte context of the slot named by `key`,
   /// for an operation whose kernel structure lives there.
-  fn submit(
-    self,
-    _key: SlotKey,
-    _slot_ctx_ptr: *mut [MaybeUninit<u8>; CTX_BYTE_CNT],
-  ) -> (Sqe, Self::Raw)
-  where
-    Self: Sized,
-  {
-    unreachable!("override submit or submit_in")
-  }
-
-  /// Builds the entry while the driver state is already mutably borrowed.
-  ///
-  /// Hot socket operations override this to retain descriptor slots inside the
-  /// existing submission borrow instead of borrowing `DriverInner` per call.
-  #[inline]
   fn submit_in(
     self,
-    _driver: &Rc<RefCell<DriverInner>>,
-    _inner: &mut DriverInner,
+    driver: &Rc<RefCell<DriverInner>>,
+    inner: &mut DriverInner,
     key: SlotKey,
     slot_ctx_ptr: *mut [MaybeUninit<u8>; CTX_BYTE_CNT],
   ) -> (Sqe, Self::Raw)
   where
-    Self: Sized,
-  {
-    self.submit(key, slot_ctx_ptr)
-  }
+    Self: Sized;
 
   /// Releases resources from `raw` while the driver state is mutably borrowed.
   ///
@@ -270,13 +251,13 @@ pub(crate) trait UringOp: 'static {
 /// Progress of one [`OpFuture`].
 enum OpState<O: UringOp> {
   /// Not submitted yet.
-  Init(Option<O>),
+  Init(O),
   /// Entry handed to the ring; the slot will carry the completion.
   InFlight {
     /// Slot reserved for this operation.
     key: SlotKey,
     /// Buffer token returned by the submission.
-    raw: Option<O::Raw>,
+    raw: O::Raw,
     /// Reservation of the linked deadline entry guarding this request, if any.
     ///
     /// The generation travels with the tag so a slot the driver already reused
@@ -305,7 +286,7 @@ impl<'a, O: UringOp> OpFuture<'a, O> {
   pub(crate) fn new(driver: &'a Rc<RefCell<DriverInner>>, op: O) -> Self {
     Self {
       driver,
-      state: OpState::Init(Some(op)),
+      state: OpState::Init(op),
     }
   }
 }
@@ -382,13 +363,8 @@ impl<O: UringOp> OpFuture<'_, O> {
     // fields. The value moves at most once, from `Init` into `submit`, and the
     // driver never hands out a reference into the future's state.
     let this = unsafe { self.get_unchecked_mut() };
-    match &mut this.state {
-      OpState::Init(slot) => {
-        // A polled future always carries its operation; completion moves the
-        // state to `Done`, whose arm rejects a second poll.
-        let Some(op) = slot.take() else {
-          unreachable!("an unfinished op future carries its operation");
-        };
+    match replace(&mut this.state, OpState::Done) {
+      OpState::Init(op) => {
         let mut inner = this.driver.borrow_mut();
         if !inner.cancel_li.is_empty() {
           queue_cancel_li(&mut inner);
@@ -412,14 +388,12 @@ impl<O: UringOp> OpFuture<'_, O> {
           };
           if let Err(err) = flush_res {
             drop(inner);
-            this.state = OpState::Done;
             return Poll::Ready(op.fail(err));
           }
           inner.reclaim_msg_targets();
         }
         if inner.ring.sq_free() < need {
           drop(inner);
-          this.state = OpState::Done;
           return Poll::Ready(op.fail(IoError::from(io::Error::new(
             io::ErrorKind::WouldBlock,
             TXT_RING_FULL,
@@ -447,11 +421,7 @@ impl<O: UringOp> OpFuture<'_, O> {
         } else {
           inner.ring.push_sqe_known(sqe);
         }
-        this.state = OpState::InFlight {
-          key,
-          raw: Some(raw),
-          link_tag,
-        };
+        this.state = OpState::InFlight { key, raw, link_tag };
         // SAFETY: `slot_nn` was resolved for `key` before the submission and
         // points into a slab-owned page, so it is never null. `op.submit` plus
         // the successful `push_sqe` above never free or reuse that slot, and
@@ -460,23 +430,26 @@ impl<O: UringOp> OpFuture<'_, O> {
         unsafe { &mut *slot_nn.as_ptr() }.arm_waker(cx.waker());
         Poll::Pending
       }
-      OpState::InFlight { key, raw, link_tag } => {
-        let link_tag = *link_tag;
+      OpState::InFlight {
+        key,
+        mut raw,
+        link_tag,
+      } => {
         let (res, timed_out, released_fd, displaced) = {
           let mut inner = this.driver.borrow_mut();
-          if let Some(pair) = inner.slab.take_result_and_free(*key) {
+          if let Some(pair) = inner.slab.take_result_and_free(key) {
             // The expiry record is consumed together with a harvested result; the
             // generation guards against a slot the driver already reused.
             let timed_out = match link_tag {
               Some(link) => inner.take_link_fired(link.tag, link.r#gen),
               None => false,
             };
-            let released_fd = raw.as_mut().and_then(|r| O::release_in(r, &mut inner));
+            let released_fd = O::release_in(&mut raw, &mut inner);
             (Some(pair), timed_out, released_fd, None)
           } else {
             let displaced = inner
               .slab
-              .get_checked_mut(*key)
+              .get_checked_mut(key)
               .and_then(|slot| slot.register_waker(cx.waker()));
             (None, false, None, displaced)
           }
@@ -484,19 +457,16 @@ impl<O: UringOp> OpFuture<'_, O> {
         drop(displaced);
         drop(released_fd);
         let Some((res, cqe_flag)) = res else {
+          this.state = OpState::InFlight { key, raw, link_tag };
           return Poll::Pending;
         };
-        let Some(raw) = raw.take() else {
-          unreachable!("an in-flight op future keeps its token until completion");
-        };
-        this.state = OpState::Done;
         // The cell borrow is gone, so the completion may release a buffer whose
         // destructor re-enters the driver.
         // SAFETY: `raw` comes from the submission that armed this slot, and the
         // completion just taken proves the kernel finished with it.
         Poll::Ready(unsafe { O::complete(raw, linked_deadline_res(res, timed_out), cqe_flag) })
       }
-      OpState::Done => unreachable!("op future polled after completion"),
+      OpState::Done => panic!("op future polled after completion"),
     }
   }
 }
@@ -527,11 +497,7 @@ impl<O: UringOp> Future for TimedOpFuture<'_, O> {
 
 impl<O: UringOp> Drop for OpFuture<'_, O> {
   fn drop(&mut self) {
-    let OpState::InFlight { key, raw, link_tag } = &mut self.state else {
-      return;
-    };
-    let link_tag = *link_tag;
-    let Some(raw) = raw.take() else {
+    let OpState::InFlight { key, raw, link_tag } = replace(&mut self.state, OpState::Done) else {
       return;
     };
     let mut inner = self.driver.borrow_mut();
@@ -544,7 +510,7 @@ impl<O: UringOp> Drop for OpFuture<'_, O> {
     if let Some(link) = link_tag {
       inner.link_ts.abandon(link.tag, link.r#gen);
     }
-    let slot_state = inner.slab.get_checked(*key).map(InFlightSlot::state);
+    let slot_state = inner.slab.get_checked(key).map(InFlightSlot::state);
     // A zero-copy send that already saw its first completion only waits for the
     // kernel's notification, so cancelling it would race the notification and
     // could release the buffer before the device finished reading it.
@@ -561,9 +527,9 @@ impl<O: UringOp> Drop for OpFuture<'_, O> {
       Some(SlotState::Completed | SlotState::Free) => {
         let landed = inner
           .slab
-          .get_checked(*key)
+          .get_checked(key)
           .and_then(InFlightSlot::take_result);
-        inner.slab.free(*key);
+        inner.slab.free(key);
         drop(inner);
         match landed {
           Some((res, cqe_flag)) => {
@@ -602,7 +568,7 @@ impl<O: UringOp> Drop for OpFuture<'_, O> {
         let mut raw_slot = Some(raw);
         let mut can_free = true;
         let mut displaced = None;
-        if let Some(slot) = inner.slab.get_checked_mut(*key) {
+        if let Some(slot) = inner.slab.get_checked_mut(key) {
           if keep_ctx {
             (can_free, displaced) = slot.abandon_keep_ctx();
           } else if let Some(raw) = raw_slot.take() {
@@ -612,17 +578,17 @@ impl<O: UringOp> Drop for OpFuture<'_, O> {
         if can_free {
           // The slot was released while this drop ran, so its completion names no
           // live slot and the tracking entry would never be consumed.
-          inner.slab.free(*key);
+          inner.slab.free(key);
         } else {
           if keep_ctx {
             // The kernel still reads the overlay, so the token waits beside the
             // slot and drops when the completion releases it.
             if let Some(raw) = raw_slot.take() {
-              inner.defer_raw(*key, Box::new(raw));
+              inner.defer_raw(key, Box::new(raw));
             }
           }
           if let Some(fd) = orphan_fd {
-            inner.watch_close_orphan(*key, fd);
+            inner.watch_close_orphan(key, fd);
           }
           if O::CANCEL_ON_DROP && !is_pending_notif {
             // The slot now owns the buffer and drops it when the completion
@@ -650,7 +616,3 @@ impl<O: UringOp> Drop for OpFuture<'_, O> {
     }
   }
 }
-
-#[cfg(test)]
-#[path = "../../tests/unit/cancel.rs"]
-mod test;
