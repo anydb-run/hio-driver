@@ -17,8 +17,6 @@ fn handle_orphan_cqe(
   #[cfg(any(feature = "net", feature = "fs"))] close_orphan_li: &mut Vec<(SlotKey, RawFd)>,
   #[cfg(feature = "tcp")] pbuf_ring_li: &[Weak<PbufRing>],
 ) {
-  #[cfg(not(any(feature = "net", feature = "fs", feature = "tcp", feature = "uds")))]
-  let _ = (slot, key, cqe);
   #[cfg(any(feature = "net", feature = "fs"))]
   if slot.kind() == OP_CLOSE {
     // An abandoned close landed. A recoverable error means the kernel left

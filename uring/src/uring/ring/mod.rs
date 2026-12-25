@@ -70,12 +70,12 @@ pub(crate) struct RawRing {
   pub no_iowait: bool,
   /// Whether a partial submission is retried on the same call.
   submit_all: bool,
-  /// Submission queue entry mapping.
-  sqe_map: MapRegion,
-  /// Ring region holding both queue headers.
-  ring_map: MapRegion,
+  /// Submission queue entry mapping (kept alive for RAII unmap order).
+  _sqe_map: MapRegion,
+  /// Ring region holding both queue headers (kept alive for RAII unmap order).
+  _ring_map: MapRegion,
   /// Completion queue region, or an interior alias of `ring_map`.
-  cq_map: MapRegion,
+  _cq_map: MapRegion,
   /// First submission queue entry.
   sqe_ptr: *mut Sqe,
   /// Shared submission head cursor.
@@ -228,10 +228,6 @@ impl Drop for RawRing {
         1,
       );
     }
-    // The three regions are unmapped by their own drop after this body and
-    // before the descriptor closes; naming their bases here keeps the mappings
-    // observably part of the ring state.
-    let _ = (self.sqe_map.base, self.ring_map.base, self.cq_map.base);
   }
 }
 

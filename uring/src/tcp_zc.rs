@@ -55,25 +55,145 @@ const ZC_OK: u8 = 1;
 /// The kernel rejected the entry; never ask again on this core.
 const ZC_OFF: u8 = 2;
 
-thread_local! {
-  /// Whether this core's kernel accepts `IORING_OP_SEND_ZC`, probed once and
-  /// then remembered, including a rejection observed at run time.
-  static SEND_ZC_STATE: Cell<u8> = const { Cell::new(ZC_UNKNOWN) };
+/// Initial consecutive large-send skips after `-ENOMEM` before probing again.
+const ZC_BACKOFF_BASE_SKIP: u32 = 4;
+/// Maximum exponent applied to [`ZC_BACKOFF_BASE_SKIP`] (`4 << 6 = 256`).
+const ZC_BACKOFF_MAX_SHIFT: u8 = 6;
+
+/// Core-local capability and `-ENOMEM` cooldown state for zero-copy sends.
+#[derive(Clone, Copy)]
+struct SendZcGate {
+  /// Probed kernel support (`ZC_UNKNOWN`, `ZC_OK`, or `ZC_OFF`).
+  cap: u8,
+  /// Current exponential backoff exponent (`0` when healthy).
+  backoff_shift: u8,
+  /// Remaining eligible large sends skipped before the next zero-copy probe.
+  skip_rem: u32,
+  /// Cumulative `-ENOMEM` fallbacks observed on this core.
+  enomem_cnt: u64,
+  /// Cumulative eligible large sends bypassed during active cooldowns.
+  cooldown_skip_cnt: u64,
 }
 
-/// Whether the zero-copy send entry may be used on this core.
-#[inline]
-fn send_zc_ok(driver: &UringDriver) -> bool {
-  SEND_ZC_STATE.with(|state| {
-    let cur = state.get();
-    if cur == ZC_UNKNOWN {
-      let ok = driver.supports_op(OP_SEND_ZC);
-      state.set(if ok { ZC_OK } else { ZC_OFF });
-      ok
-    } else {
-      cur == ZC_OK
+impl SendZcGate {
+  /// Initial unprobed core state.
+  const fn new() -> Self {
+    Self {
+      cap: ZC_UNKNOWN,
+      backoff_shift: 0,
+      skip_rem: 0,
+      enomem_cnt: 0,
+      cooldown_skip_cnt: 0,
     }
-  })
+  }
+}
+
+thread_local! {
+  /// Core-local `IORING_OP_SEND_ZC` capability and `-ENOMEM` backoff gate.
+  static SEND_ZC_GATE: Cell<SendZcGate> = const { Cell::new(SendZcGate::new()) };
+}
+
+/// Checks whether this core should attempt `IORING_OP_SEND_ZC` for this call.
+///
+/// Returns `Some(recovering)` when zero-copy should be submitted (`recovering`
+/// is true only while probing after a cooldown window), or `None` when
+/// disabled or cooling down. Healthy calls pay a single `Cell::get` read with
+/// no writes.
+#[inline]
+fn send_zc_try_arm(driver: &UringDriver) -> Option<bool> {
+  let gate = SEND_ZC_GATE.with(Cell::get);
+  match gate.cap {
+    ZC_OFF => None,
+    ZC_UNKNOWN => {
+      let ok = driver.supports_op(OP_SEND_ZC);
+      let cap = if ok { ZC_OK } else { ZC_OFF };
+      SEND_ZC_GATE.with(|cell| {
+        let mut next = cell.get();
+        next.cap = cap;
+        cell.set(next);
+      });
+      ok.then_some(false)
+    }
+    _ => {
+      if gate.skip_rem == 0 {
+        return Some(gate.backoff_shift > 0);
+      }
+      SEND_ZC_GATE.with(|cell| {
+        let mut next = cell.get();
+        if next.skip_rem == 0 {
+          return Some(next.backoff_shift > 0);
+        }
+        next.skip_rem -= 1;
+        next.cooldown_skip_cnt = next.cooldown_skip_cnt.saturating_add(1);
+        cell.set(next);
+        None
+      })
+    }
+  }
+}
+
+/// Permanently disables `IORING_OP_SEND_ZC` on this core after `EINVAL`/`EOPNOTSUPP`.
+#[cold]
+fn disable_send_zc() {
+  SEND_ZC_GATE.with(|cell| {
+    let mut gate = cell.get();
+    gate.cap = ZC_OFF;
+    gate.backoff_shift = 0;
+    gate.skip_rem = 0;
+    cell.set(gate);
+  });
+}
+
+/// Advances the exponential `-ENOMEM` cooldown window after a failed zero-copy send.
+#[cold]
+fn note_send_zc_enomem() {
+  SEND_ZC_GATE.with(|cell| {
+    let mut gate = cell.get();
+    let shift = gate.backoff_shift.min(ZC_BACKOFF_MAX_SHIFT);
+    gate.skip_rem = ZC_BACKOFF_BASE_SKIP << shift;
+    gate.backoff_shift = shift.saturating_add(1).min(ZC_BACKOFF_MAX_SHIFT);
+    gate.enomem_cnt = gate.enomem_cnt.saturating_add(1);
+    cell.set(gate);
+  });
+}
+
+/// Clears the cooldown state once a post-cooldown `IORING_OP_SEND_ZC` probe succeeds.
+#[cold]
+fn reset_send_zc_backoff() {
+  SEND_ZC_GATE.with(|cell| {
+    let mut gate = cell.get();
+    if gate.backoff_shift != 0 || gate.skip_rem != 0 {
+      gate.backoff_shift = 0;
+      gate.skip_rem = 0;
+      cell.set(gate);
+    }
+  });
+}
+
+impl UringDriver {
+  /// Whether `IORING_OP_SEND_ZC` is currently enabled on this core.
+  #[inline]
+  pub fn send_zc_enabled(&self) -> bool {
+    SEND_ZC_GATE.with(|cell| cell.get().cap == ZC_OK)
+  }
+
+  /// Zero-copy sends on this core rejected with `-ENOMEM` that fell back to plain send.
+  #[inline]
+  pub fn send_zc_enomem_cnt(&self) -> u64 {
+    SEND_ZC_GATE.with(|cell| cell.get().enomem_cnt)
+  }
+
+  /// Eligible large sends on this core bypassed during an `-ENOMEM` cooldown window.
+  #[inline]
+  pub fn send_zc_cooldown_skip_cnt(&self) -> u64 {
+    SEND_ZC_GATE.with(|cell| cell.get().cooldown_skip_cnt)
+  }
+
+  /// Remaining eligible large sends skipped before the next zero-copy probe.
+  #[inline]
+  pub fn send_zc_cooldown_rem(&self) -> u32 {
+    SEND_ZC_GATE.with(|cell| cell.get().skip_rem)
+  }
 }
 
 /// Result of one provided-buffer receive.
@@ -339,9 +459,12 @@ pub(crate) async fn tcp_send_zc<B: IoBuf>(
     Ok(target) => target,
     Err(err) => return (Err(err), buf),
   };
-  if buf.buf_len() < SEND_ZC_MIN_LEN || !send_zc_ok(driver) {
+  if buf.buf_len() < SEND_ZC_MIN_LEN {
     return driver.tcp_send(sock, buf).await;
   }
+  let Some(recovering) = send_zc_try_arm(driver) else {
+    return driver.tcp_send(sock, buf).await;
+  };
   let buf_index = driver.send_buf_index(buf.as_init().as_ptr(), buf.buf_len());
   let op = SendZcOp {
     fd,
@@ -353,14 +476,20 @@ pub(crate) async fn tcp_send_zc<B: IoBuf>(
     (Err(err), buf) if matches!(err.raw_os_error(), Some(libc::EINVAL | libc::EOPNOTSUPP)) => {
       // The kernel does not know the entry after all; stop trying on this core
       // and carry the same payload on the plain send path.
-      SEND_ZC_STATE.with(|state| state.set(ZC_OFF));
+      disable_send_zc();
       driver.tcp_send(sock, buf).await
     }
     (Err(err), buf) if err.raw_os_error() == Some(libc::ENOMEM) => {
       // Locked-memory quota or pinned-page pressure rejected this zero-copy send;
-      // fall back to plain send for this call without disabling ZC core-wide.
+      // enter exponential cooldown on this core and fall back to plain send.
+      note_send_zc_enomem();
       driver.tcp_send(sock, buf).await
     }
-    out => out,
+    out => {
+      if recovering && out.0.is_ok() {
+        reset_send_zc_backoff();
+      }
+      out
+    }
   }
 }
