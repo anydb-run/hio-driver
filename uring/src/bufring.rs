@@ -178,9 +178,9 @@ pub(crate) struct PbufRing {
   enobuf_cnt: Cell<u64>,
   /// Pool that owns the blocks and outlives every buffer.
   pool_inner: Weak<UringBufPoolInner>,
-  /// Shared wake state owning `ring_fd`, keeping the ring descriptor open
-  /// until unregistration completes in `Drop`.
-  wake_inner: Arc<WakeInner>,
+  /// Shared wake state owning `ring_fd`, held only while the kernel still
+  /// owns the registration so unregistration releases it on driver teardown.
+  wake_inner: Cell<Option<Arc<WakeInner>>>,
 }
 
 impl PbufRing {
@@ -202,7 +202,7 @@ impl PbufRing {
     let ring_cap = ring_cap_for(buf_cap);
     let map_len = round_up_page(usize::from(ring_cap) * size_of::<IoUringBuf>(), page_size());
     let base = map_anon(map_len)?;
-    let wake_inner = Arc::clone(driver.borrow().ring.wake_inner());
+    let wake_inner = Cell::new(Some(Arc::clone(driver.borrow().ring.wake_inner())));
     let reg = IoUringBufReg {
       ring_addr: base.addr() as u64,
       ring_entry_cnt: u32::from(ring_cap),
@@ -489,6 +489,7 @@ impl PbufRing {
     {
       self.ring_active.set(false);
       self.recycle_bgid();
+      drop(self.wake_inner.take());
     }
   }
 
@@ -500,16 +501,20 @@ impl PbufRing {
   /// Attempts the last unregister and reports whether the kernel may still
   /// read the ring.
   ///
-  /// Holding `Arc<WakeInner>` keeps `ring_fd` open until this unregister runs,
-  /// so the registration is dropped without ever borrowing `DriverInner` or
-  /// risking a closed/reused descriptor.
+  /// When [`Self::unregister`] already cleared the registration (and dropped
+  /// `wake_inner`), this returns immediately. Otherwise `wake_inner` still
+  /// holds `Arc<WakeInner>` so `ring_fd` stays open and un-reused throughout
+  /// the fallback `IORING_UNREGISTER_PBUF_RING` syscall, then drops on return.
   fn kernel_holds_ring(&self) -> bool {
     if !self.ring_active.replace(false) {
       return false;
     }
+    let Some(wake) = self.wake_inner.take() else {
+      return false;
+    };
     let reg = self.unreg_arg();
     let holds = sys_io_uring_register(
-      self.wake_inner.ring_fd.as_raw_fd(),
+      wake.ring_fd.as_raw_fd(),
       IORING_UNREGISTER_PBUF_RING,
       (&raw const reg).cast::<c_void>(),
       1,
@@ -547,9 +552,9 @@ impl Drop for PbufRing {
     state.spare_bid_li.clear();
     state.inc_li.clear();
     // SAFETY: `base` is the mapping created once in `try_register`. The kernel
-    // no longer owns the ring either because a prior unregister succeeded and
-    // cleared `ring_active`, or because the final unregister through the live
-    // `Arc<WakeInner>` succeeded above before `wake_inner` drops `ring_fd`, so
+    // no longer owns the ring either because [`Self::unregister`] cleared
+    // `ring_active` earlier, or because the fallback unregister through the
+    // still-live `Arc<WakeInner>` succeeded in [`Self::kernel_holds_ring`], so
     // no kernel access to these pages can remain.
     let _ = unsafe { munmap(self.base, self.map_len) };
   }

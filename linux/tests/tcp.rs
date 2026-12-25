@@ -375,10 +375,6 @@ fn tcp_vec_cancel_drop_frees_inline_and_heap_and_foreign_sock_rejected() {
 
   block_on(&driver, driver.sock_close(client)).expect("client close failed");
   block_on(&driver, driver.sock_close(server)).expect("server close failed");
-  // Drop pooled buffer handles before checking process descriptor counts, as
-  // the buffer pool retains `WakeInner` (`ring_fd` + `event_fd`) until dropped.
-  drop(buf);
-  drop(pool);
   drop(other);
   drop(driver);
   assert_eq!(
@@ -386,6 +382,8 @@ fn tcp_vec_cancel_drop_frees_inline_and_heap_and_foreign_sock_rejected() {
     base,
     "canceled operations leaked a descriptor"
   );
+  drop(buf);
+  drop(pool);
 }
 
 #[cfg(feature = "uring")]
