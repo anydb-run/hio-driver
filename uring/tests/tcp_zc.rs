@@ -11,15 +11,17 @@ pub mod support;
 use std::{
   cell::Cell,
   fs::read_to_string,
+  future::Future,
   io::{Error as IoError, Write as _, stderr},
   rc::Rc,
-  time::Duration,
+  task::{Context, Poll, Waker},
+  time::{Duration, Instant},
 };
 
 use drive::block_on;
-use hio_trait::{Domain, IoBuf, NetDriver, SockCfg, SockType, TcpDriver};
+use hio_trait::{Domain, IoBuf, IoDriver, NetDriver, Shutdown, SockCfg, SockType, TcpDriver};
 use hio_uring::{UringDriver, UringSock, op_code};
-use libc::{EINVAL, RLIMIT_MEMLOCK, getrlimit, rlimit, setrlimit};
+use libc::{EINVAL, ENOMEM, RLIMIT_MEMLOCK, getrlimit, rlimit, setrlimit};
 use support::new_driver;
 
 /// Wall-clock bound of one asynchronous operation.
@@ -223,6 +225,295 @@ fn send_tracked_all(
   eligible_calls
 }
 
+/// Opens a connected loopback `(listener, client, server)` triple on `driver`.
+fn open_connected_pair(driver: &UringDriver) -> (UringSock, UringSock, UringSock) {
+  let listener_ub = driver
+    .sock_open(
+      Domain::V4,
+      SockType::Stream,
+      &SockCfg::new().with_reuse_addr(true),
+    )
+    .expect("open listener");
+  let listener = driver.sock_adopt(listener_ub).expect("adopt listener");
+  driver
+    .tcp_bind(&listener, "127.0.0.1:0".parse().expect("loopback addr"))
+    .expect("bind listener");
+  driver.tcp_listen(&listener, 16).expect("listen");
+  let local = driver.tcp_local_addr(&listener).expect("local addr");
+
+  let client_ub = driver
+    .sock_open(Domain::V4, SockType::Stream, &SockCfg::new())
+    .expect("open client");
+  let client = driver.sock_adopt(client_ub).expect("adopt client");
+  block_on(driver, driver.tcp_connect(&client, local)).expect("connect");
+  let (srv_ub, _) = block_on(driver, driver.tcp_accept_unbound(&listener)).expect("accept");
+  let server = driver.sock_adopt(srv_ub).expect("adopt server");
+  (listener, client, server)
+}
+
+/// Polls 1000 concurrent 64 KiB `tcp_send_zc` calls in one event-loop turn once
+/// cooldown has expired, verifying only 1 probe enters `OP_SEND_ZC` while the
+/// remaining 999 bypass directly to `tcp_send`.
+fn verify_concurrent_probe_wave(
+  driver: &UringDriver,
+  client: &UringSock,
+  server: &UringSock,
+  pattern: &[u8],
+  drops: &Rc<Cell<usize>>,
+) {
+  const WAVE_CNT: usize = 1000;
+  let enomem_before = driver.send_zc_enomem_cnt();
+  let skip_before = driver.send_zc_cooldown_skip_cnt();
+  let drops_before = drops.get();
+
+  let mut cx = Context::from_waker(Waker::noop());
+  let mut pending = Vec::with_capacity(WAVE_CNT);
+  for _ in 0..WAVE_CNT {
+    let buf = DropTrackBuf::new(pattern.to_vec(), Rc::clone(drops));
+    let mut fut = Box::pin(driver.tcp_send_zc(client, buf));
+    assert!(
+      fut.as_mut().poll(&mut cx).is_pending(),
+      "initial poll of send future must yield pending"
+    );
+    pending.push(fut);
+  }
+
+  // Immediately after polling the whole wave in one turn, only the sole probe
+  // may hold `probing == true`; all remaining 999 must have bypassed.
+  assert!(
+    driver.send_zc_probing(),
+    "concurrent wave at cooldown boundary must hold single in-flight probe"
+  );
+  assert_eq!(
+    driver.send_zc_enomem_cnt() - enomem_before,
+    0,
+    "probe failure must not settle before second poll"
+  );
+  assert_eq!(
+    driver.send_zc_cooldown_skip_cnt() - skip_before,
+    (WAVE_CNT - 1) as u64,
+    "all 999 concurrent calls must bypass OP_SEND_ZC while probe is in flight"
+  );
+
+  // Drive every queued send to completion while draining the loopback receiver.
+  let mut recv_scratch = Some(vec![0u8; 64 * 1024]);
+  let mut recv_fut = None;
+  let mut total_got = 0usize;
+  let mut total_eligible = WAVE_CNT;
+  let target_bytes = WAVE_CNT * pattern.len();
+  let deadline = Instant::now() + Duration::from_secs(15);
+  let mut idx = 0usize;
+  while !pending.is_empty() || total_got < target_bytes {
+    assert!(
+      Instant::now() < deadline,
+      "concurrent 1000-send wave did not finish in time (pending={}, got={total_got}/{target_bytes})",
+      pending.len()
+    );
+    if total_got < target_bytes {
+      let mut drained = false;
+      loop {
+        let mut fut = match recv_fut.take() {
+          Some(fut) => fut,
+          None => {
+            Box::pin(driver.tcp_recv(server, recv_scratch.take().expect("recv scratch missing")))
+          }
+        };
+        match fut.as_mut().poll(&mut cx) {
+          Poll::Ready((res, back)) => {
+            let cnt = res.expect("concurrent wave recv failed");
+            assert!(cnt > 0, "concurrent wave recv EOF");
+            total_got += cnt;
+            recv_scratch = Some(back);
+            drained = true;
+            if total_got >= target_bytes {
+              break;
+            }
+          }
+          Poll::Pending => {
+            recv_fut = Some(fut);
+            break;
+          }
+        }
+      }
+      if drained && pending.is_empty() {
+        continue;
+      }
+    }
+
+    if idx < pending.len() {
+      if let Poll::Ready((res, mut back)) = pending[idx].as_mut().poll(&mut cx) {
+        let cnt = res.expect("concurrent wave send failed");
+        assert!(cnt > 0, "concurrent wave send made no progress");
+        back.advance(cnt);
+        if back.is_done() {
+          drop(pending.swap_remove(idx));
+          drop(back);
+        } else {
+          if back.as_init().len() >= SEND_ZC_MIN_LEN {
+            total_eligible += 1;
+          }
+          let mut next_fut = Box::pin(driver.tcp_send_zc(client, back));
+          let _ = next_fut.as_mut().poll(&mut cx);
+          pending[idx] = next_fut;
+          idx += 1;
+        }
+      } else {
+        idx += 1;
+      }
+      continue;
+    }
+    idx = 0;
+
+    driver.submit_wait(Some(WAIT_SLICE)).expect("wait failed");
+  }
+
+  assert!(
+    !driver.send_zc_probing(),
+    "completed wave must release in-flight probing sentinel"
+  );
+  let enomem_delta = driver.send_zc_enomem_cnt() - enomem_before;
+  let skip_delta = driver.send_zc_cooldown_skip_cnt() - skip_before;
+  let extra_probes = (total_eligible - WAVE_CNT) / 256;
+  assert!(
+    (1..=1 + extra_probes as u64).contains(&enomem_delta),
+    "1000 concurrent calls at cooldown boundary must emit 1 probe per window (got {enomem_delta} out of {total_eligible} calls)"
+  );
+  assert_eq!(
+    enomem_delta + skip_delta,
+    total_eligible as u64,
+    "every eligible large send must account to either -ENOMEM fallback or cooldown skip"
+  );
+  assert_eq!(drops.get(), drops_before + WAVE_CNT);
+}
+
+/// Drains remaining cooldown skips one-by-one until `send_zc_cooldown_rem() == 0`.
+fn drain_cooldown(
+  driver: &UringDriver,
+  client: &UringSock,
+  server: &UringSock,
+  pattern: &[u8],
+  drops: &Rc<Cell<usize>>,
+) {
+  while driver.send_zc_cooldown_rem() > 0 {
+    send_tracked_all(driver, client, server, pattern, drops);
+  }
+}
+
+/// Drops an in-flight probe future before completion and verifies `probing`
+/// resets immediately so subsequent sends recover once memlock is restored.
+fn verify_probe_drop_resets_and_recovers(
+  driver: &UringDriver,
+  client: &UringSock,
+  server: &UringSock,
+  pattern: &[u8],
+  drops: &Rc<Cell<usize>>,
+) {
+  let guard = MemlockGuard::cap_bytes(0);
+  assert!(
+    !matches!(guard.mode, MemlockMode::Failed(_)),
+    "lowering RLIMIT_MEMLOCK must remain allowed"
+  );
+  drain_cooldown(driver, client, server, pattern, drops);
+  if driver.send_zc_enomem_cnt() == 0 {
+    send_tracked_all(driver, client, server, pattern, drops);
+    drain_cooldown(driver, client, server, pattern, drops);
+  }
+  assert_eq!(driver.send_zc_cooldown_rem(), 0);
+
+  let drops_before = drops.get();
+  let mut cx = Context::from_waker(Waker::noop());
+  let buf = DropTrackBuf::new(pattern.to_vec(), Rc::clone(drops));
+  let mut fut = Box::pin(driver.tcp_send_zc(client, buf));
+  assert!(
+    fut.as_mut().poll(&mut cx).is_pending(),
+    "in-flight probe must yield pending on first poll"
+  );
+  assert!(
+    driver.send_zc_probing(),
+    "pending probe must hold probing sentinel"
+  );
+  drop(fut);
+  assert!(
+    !driver.send_zc_probing(),
+    "dropping probe future must immediately clear probing sentinel"
+  );
+
+  let deadline = Instant::now() + OP_TIMEOUT;
+  while driver.live_slot_cnt() > 0 {
+    assert!(Instant::now() < deadline, "orphaned probe slot leaked");
+    driver.submit_wait(Some(WAIT_SLICE)).expect("wait failed");
+  }
+  assert_eq!(
+    drops.get(),
+    drops_before + 1,
+    "orphaned probe buffer must drop exactly once after ring completion"
+  );
+
+  drop(guard);
+  send_tracked_all(driver, client, server, pattern, drops);
+  assert!(
+    !driver.send_zc_probing(),
+    "post-drop recovery probe must leave probing false"
+  );
+  assert_eq!(
+    driver.send_zc_cooldown_rem(),
+    0,
+    "restored memlock must clear backoff after aborted probe"
+  );
+}
+
+/// Completes a post-cooldown probe with `-EPIPE` (non-`-ENOMEM` error) and
+/// verifies `probing` resets and subsequent restored transfers recover full ZC.
+fn verify_probe_non_enomem_err_resets_and_recovers(
+  driver: &UringDriver,
+  client: &UringSock,
+  server: &UringSock,
+  pattern: &[u8],
+  drops: &Rc<Cell<usize>>,
+) {
+  let guard = MemlockGuard::cap_bytes(0);
+  assert!(
+    !matches!(guard.mode, MemlockMode::Failed(_)),
+    "lowering RLIMIT_MEMLOCK must remain allowed"
+  );
+  send_tracked_all(driver, client, server, pattern, drops);
+  drain_cooldown(driver, client, server, pattern, drops);
+  assert_eq!(driver.send_zc_cooldown_rem(), 0);
+  // Restore memlock before probing the shutdown socket so the kernel reaches
+  // the socket write check and fails with `-EPIPE` rather than `-ENOMEM`.
+  drop(guard);
+
+  let (tmp_listener, tmp_client, tmp_server) = open_connected_pair(driver);
+  block_on(driver, driver.tcp_shutdown(&tmp_client, Shutdown::Write)).expect("shutdown write");
+  let drops_before = drops.get();
+  let buf = DropTrackBuf::new(pattern.to_vec(), Rc::clone(drops));
+  let (res, back) = block_on(driver, driver.tcp_send_zc(&tmp_client, buf));
+  let err = res.expect_err("send on write-shutdown socket must fail");
+  assert_ne!(
+    err.raw_os_error(),
+    Some(ENOMEM),
+    "shutdown probe must fail with non-ENOMEM socket error"
+  );
+  drop(back);
+  assert_eq!(drops.get(), drops_before + 1);
+  assert!(
+    !driver.send_zc_probing(),
+    "non-ENOMEM probe failure must clear probing sentinel"
+  );
+  assert!(driver.send_zc_enabled());
+  block_on(driver, driver.sock_close(tmp_client)).expect("close tmp client");
+  block_on(driver, driver.sock_close(tmp_server)).expect("close tmp server");
+  block_on(driver, driver.sock_close(tmp_listener)).expect("close tmp listener");
+
+  // Subsequent healthy transfer clears backoff and resumes full concurrent ZC.
+  send_tracked_all(driver, client, server, pattern, drops);
+  assert_eq!(driver.send_zc_cooldown_rem(), 0);
+  assert!(!driver.send_zc_probing());
+  let skip_before = driver.send_zc_cooldown_skip_cnt();
+  send_tracked_all(driver, client, server, pattern, drops);
+  assert_eq!(driver.send_zc_cooldown_skip_cnt(), skip_before);
+}
+
 /// Runs healthy baseline, 1000-send `-ENOMEM` logarithmic backoff, and
 /// post-restore `OP_SEND_ZC` recovery sequentially inside one test binary so
 /// process-global `RLIMIT_MEMLOCK` changes cannot race concurrent tests.
@@ -246,27 +537,7 @@ fn tcp_send_zc_falls_back_on_memlock_enomem_backs_off_and_recovers() {
     return;
   }
 
-  let listener_ub = driver
-    .sock_open(
-      Domain::V4,
-      SockType::Stream,
-      &SockCfg::new().with_reuse_addr(true),
-    )
-    .expect("open listener");
-  let listener = driver.sock_adopt(listener_ub).expect("adopt listener");
-  driver
-    .tcp_bind(&listener, "127.0.0.1:0".parse().expect("loopback addr"))
-    .expect("bind listener");
-  driver.tcp_listen(&listener, 16).expect("listen");
-  let local = driver.tcp_local_addr(&listener).expect("local addr");
-
-  let client_ub = driver
-    .sock_open(Domain::V4, SockType::Stream, &SockCfg::new())
-    .expect("open client");
-  let client = driver.sock_adopt(client_ub).expect("adopt client");
-  block_on(&driver, driver.tcp_connect(&client, local)).expect("connect");
-  let (srv_ub, _) = block_on(&driver, driver.tcp_accept_unbound(&listener)).expect("accept");
-  let server = driver.sock_adopt(srv_ub).expect("adopt server");
+  let (listener, client, server) = open_connected_pair(&driver);
 
   const LEN: usize = 64 * 1024;
   let pat0 = make_pattern(LEN, 0);
@@ -330,6 +601,10 @@ fn tcp_send_zc_falls_back_on_memlock_enomem_backs_off_and_recovers() {
     "-ENOMEM backoff must not permanently disable OP_SEND_ZC"
   );
 
+  // 2b. Concurrent 1000-send wave at cooldown boundary must emit only 1 probe.
+  drain_cooldown(&driver, &client, &server, &pat0, &drops);
+  verify_concurrent_probe_wave(&driver, &client, &server, &pat0, &drops);
+
   // 3. Restore RLIMIT_MEMLOCK and verify cooldown probes recover OP_SEND_ZC.
   let can_recover = guard.can_restore_above(LEN as u64);
   drop(guard);
@@ -388,6 +663,10 @@ fn tcp_send_zc_falls_back_on_memlock_enomem_backs_off_and_recovers() {
     assert_eq!(drops.get(), drops_before_rec + probe_budget + 2);
     drop(recheck);
   }
+
+  // 4. Probe dropped in-flight and non-ENOMEM probe error must never wedge probing.
+  verify_probe_drop_resets_and_recovers(&driver, &client, &server, &pat0, &drops);
+  verify_probe_non_enomem_err_resets_and_recovers(&driver, &client, &server, &pat0, &drops);
 
   block_on(&driver, driver.sock_close(client)).expect("close client");
   block_on(&driver, driver.sock_close(server)).expect("close server");

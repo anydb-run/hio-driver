@@ -67,6 +67,8 @@ struct SendZcGate {
   cap: u8,
   /// Current exponential backoff exponent (`0` when healthy).
   backoff_shift: u8,
+  /// Whether one post-cooldown probe is currently in flight on this core.
+  probing: bool,
   /// Remaining eligible large sends skipped before the next zero-copy probe.
   skip_rem: u32,
   /// Cumulative `-ENOMEM` fallbacks observed on this core.
@@ -81,6 +83,7 @@ impl SendZcGate {
     Self {
       cap: ZC_UNKNOWN,
       backoff_shift: 0,
+      probing: false,
       skip_rem: 0,
       enomem_cnt: 0,
       cooldown_skip_cnt: 0,
@@ -93,43 +96,76 @@ thread_local! {
   static SEND_ZC_GATE: Cell<SendZcGate> = const { Cell::new(SendZcGate::new()) };
 }
 
+/// Scope guard clearing `SendZcGate::probing` if an in-flight probe drops
+/// early or ends in a non-`-ENOMEM` error.
+struct ProbeGuard(bool);
+
+impl ProbeGuard {
+  /// Arms the guard when `active` is true.
+  #[inline]
+  fn new(active: bool) -> Self {
+    Self(active)
+  }
+
+  /// Disarms the guard after the probe settles explicitly.
+  #[inline]
+  fn disarm(&mut self) {
+    self.0 = false;
+  }
+}
+
+impl Drop for ProbeGuard {
+  #[inline]
+  fn drop(&mut self) {
+    if self.0 {
+      SEND_ZC_GATE.with(|cell| {
+        let mut gate = cell.get();
+        gate.probing = false;
+        cell.set(gate);
+      });
+    }
+  }
+}
+
 /// Checks whether this core should attempt `IORING_OP_SEND_ZC` for this call.
 ///
 /// Returns `Some(recovering)` when zero-copy should be submitted (`recovering`
-/// is true only while probing after a cooldown window), or `None` when
-/// disabled or cooling down. Healthy calls pay a single `Cell::get` read with
-/// no writes.
+/// is true only for the single in-flight probe after a cooldown window), or
+/// `None` when disabled, cooling down, or a probe is already in flight. Healthy
+/// calls pay a single `Cell::get` read with no writes.
 #[inline]
 fn send_zc_try_arm(driver: &UringDriver) -> Option<bool> {
-  let gate = SEND_ZC_GATE.with(Cell::get);
-  match gate.cap {
-    ZC_OFF => None,
-    ZC_UNKNOWN => {
-      let ok = driver.supports_op(OP_SEND_ZC);
-      let cap = if ok { ZC_OK } else { ZC_OFF };
-      SEND_ZC_GATE.with(|cell| {
-        let mut next = cell.get();
-        next.cap = cap;
-        cell.set(next);
-      });
-      ok.then_some(false)
-    }
-    _ => {
-      if gate.skip_rem == 0 {
-        return Some(gate.backoff_shift > 0);
+  SEND_ZC_GATE.with(|cell| {
+    let mut gate = cell.get();
+    match gate.cap {
+      ZC_OFF => None,
+      ZC_UNKNOWN => {
+        let ok = driver.supports_op(OP_SEND_ZC);
+        gate.cap = if ok { ZC_OK } else { ZC_OFF };
+        cell.set(gate);
+        ok.then_some(false)
       }
-      SEND_ZC_GATE.with(|cell| {
-        let mut next = cell.get();
-        if next.skip_rem == 0 {
-          return Some(next.backoff_shift > 0);
+      _ => {
+        if gate.probing {
+          gate.cooldown_skip_cnt = gate.cooldown_skip_cnt.saturating_add(1);
+          cell.set(gate);
+          return None;
         }
-        next.skip_rem -= 1;
-        next.cooldown_skip_cnt = next.cooldown_skip_cnt.saturating_add(1);
-        cell.set(next);
-        None
-      })
+        if gate.skip_rem > 0 {
+          gate.skip_rem -= 1;
+          gate.cooldown_skip_cnt = gate.cooldown_skip_cnt.saturating_add(1);
+          cell.set(gate);
+          return None;
+        }
+        if gate.backoff_shift > 0 {
+          gate.probing = true;
+          cell.set(gate);
+          return Some(true);
+        }
+        Some(false)
+      }
     }
-  }
+  })
 }
 
 /// Permanently disables `IORING_OP_SEND_ZC` on this core after `EINVAL`/`EOPNOTSUPP`.
@@ -139,6 +175,7 @@ fn disable_send_zc() {
     let mut gate = cell.get();
     gate.cap = ZC_OFF;
     gate.backoff_shift = 0;
+    gate.probing = false;
     gate.skip_rem = 0;
     cell.set(gate);
   });
@@ -146,13 +183,21 @@ fn disable_send_zc() {
 
 /// Advances the exponential `-ENOMEM` cooldown window after a failed zero-copy send.
 #[cold]
-fn note_send_zc_enomem() {
+fn note_send_zc_enomem(recovering: bool) {
   SEND_ZC_GATE.with(|cell| {
     let mut gate = cell.get();
+    gate.enomem_cnt = gate.enomem_cnt.saturating_add(1);
+    if recovering {
+      gate.probing = false;
+    } else if gate.backoff_shift > 0 || gate.skip_rem > 0 || gate.probing {
+      // Another failure in the same healthy wave already armed cooldown;
+      // preserve that window instead of saturating `backoff_shift` in one burst.
+      cell.set(gate);
+      return;
+    }
     let shift = gate.backoff_shift.min(ZC_BACKOFF_MAX_SHIFT);
     gate.skip_rem = ZC_BACKOFF_BASE_SKIP << shift;
     gate.backoff_shift = shift.saturating_add(1).min(ZC_BACKOFF_MAX_SHIFT);
-    gate.enomem_cnt = gate.enomem_cnt.saturating_add(1);
     cell.set(gate);
   });
 }
@@ -162,11 +207,10 @@ fn note_send_zc_enomem() {
 fn reset_send_zc_backoff() {
   SEND_ZC_GATE.with(|cell| {
     let mut gate = cell.get();
-    if gate.backoff_shift != 0 || gate.skip_rem != 0 {
-      gate.backoff_shift = 0;
-      gate.skip_rem = 0;
-      cell.set(gate);
-    }
+    gate.probing = false;
+    gate.backoff_shift = 0;
+    gate.skip_rem = 0;
+    cell.set(gate);
   });
 }
 
@@ -175,6 +219,12 @@ impl UringDriver {
   #[inline]
   pub fn send_zc_enabled(&self) -> bool {
     SEND_ZC_GATE.with(|cell| cell.get().cap == ZC_OK)
+  }
+
+  /// Whether a post-cooldown `IORING_OP_SEND_ZC` probe is currently in flight on this core.
+  #[inline]
+  pub fn send_zc_probing(&self) -> bool {
+    SEND_ZC_GATE.with(|cell| cell.get().probing)
   }
 
   /// Zero-copy sends on this core rejected with `-ENOMEM` that fell back to plain send.
@@ -465,6 +515,7 @@ pub(crate) async fn tcp_send_zc<B: IoBuf>(
   let Some(recovering) = send_zc_try_arm(driver) else {
     return driver.tcp_send(sock, buf).await;
   };
+  let mut probe_guard = ProbeGuard::new(recovering);
   let buf_index = driver.send_buf_index(buf.as_init().as_ptr(), buf.buf_len());
   let op = SendZcOp {
     fd,
@@ -476,17 +527,20 @@ pub(crate) async fn tcp_send_zc<B: IoBuf>(
     (Err(err), buf) if matches!(err.raw_os_error(), Some(libc::EINVAL | libc::EOPNOTSUPP)) => {
       // The kernel does not know the entry after all; stop trying on this core
       // and carry the same payload on the plain send path.
+      probe_guard.disarm();
       disable_send_zc();
       driver.tcp_send(sock, buf).await
     }
     (Err(err), buf) if err.raw_os_error() == Some(libc::ENOMEM) => {
       // Locked-memory quota or pinned-page pressure rejected this zero-copy send;
       // enter exponential cooldown on this core and fall back to plain send.
-      note_send_zc_enomem();
+      probe_guard.disarm();
+      note_send_zc_enomem(recovering);
       driver.tcp_send(sock, buf).await
     }
     out => {
       if recovering && out.0.is_ok() {
+        probe_guard.disarm();
         reset_send_zc_backoff();
       }
       out

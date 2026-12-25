@@ -18,7 +18,6 @@ use std::{
   io,
   net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream},
   pin::pin,
-  slice::from_ref,
   task::{Context, Waker},
   thread,
 };
@@ -376,6 +375,10 @@ fn tcp_vec_cancel_drop_frees_inline_and_heap_and_foreign_sock_rejected() {
 
   block_on(&driver, driver.sock_close(client)).expect("client close failed");
   block_on(&driver, driver.sock_close(server)).expect("server close failed");
+  // Drop pooled buffer handles before checking process descriptor counts, as
+  // the buffer pool retains `WakeInner` (`ring_fd` + `event_fd`) until dropped.
+  drop(buf);
+  drop(pool);
   drop(other);
   drop(driver);
   assert_eq!(
@@ -429,13 +432,18 @@ fn tcp_send_vec_above_max_iov_restores_vector() {
   // 1024 one-byte segments travel and the whole 1030-element vector returns.
   const SEG_CNT: usize = 1030;
   const KERNEL_IOV_CNT: usize = 1024;
-  // The vector contract requires `'static` segments, so the test data is
-  // leaked once for the lifetime of the process.
-  let byte_li: &'static [u8] = Box::leak((0..SEG_CNT).map(|idx| (idx % 256) as u8).collect());
-  let seg_li: Vec<&'static [u8]> = byte_li.iter().map(from_ref).collect();
+  let expected: Vec<u8> = (0..SEG_CNT).map(|idx| (idx % 256) as u8).collect();
+  let seg_li: Vec<Vec<u8>> = expected.iter().copied().map(|byte| vec![byte]).collect();
 
   let (res, seg_li) = block_on(&driver, driver.tcp_send_vec(&client, seg_li));
   assert_eq!(seg_li.len(), SEG_CNT, "wide send lost vector segments");
+  assert!(
+    seg_li
+      .iter()
+      .enumerate()
+      .all(|(idx, seg)| seg.as_slice() == [expected[idx]]),
+    "wide send altered returned vector segments"
+  );
   if driver.backend() == LinuxBackend::Epoll {
     assert_eq!(
       res.expect_err("oversized writev accepted").kind(),
@@ -448,7 +456,7 @@ fn tcp_send_vec_above_max_iov_restores_vector() {
   let (res, buf) = block_on(&driver, driver.tcp_recv(&server, vec![0u8; KERNEL_IOV_CNT]));
   let got = res.expect("wide receive failed");
   assert_eq!(got, KERNEL_IOV_CNT);
-  assert_eq!(&buf[..got], &byte_li[..KERNEL_IOV_CNT]);
+  assert_eq!(&buf[..got], &expected[..KERNEL_IOV_CNT]);
 
   block_on(&driver, driver.sock_close(client)).expect("client close failed");
   block_on(&driver, driver.sock_close(server)).expect("server close failed");

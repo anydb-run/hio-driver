@@ -351,22 +351,27 @@ fn tcp_send_zc_large_transfer_and_small_fallback() {
   let (client, server) = connected_pair(&driver, cfg);
 
   // A 64 KiB payload crosses the zero-copy threshold; a partial completion only
-  // sends a prefix, so the remaining slice follows.
+  // sends a prefix, so the remaining slice advances in place until complete.
   const LEN: usize = 64 * 1024;
-  let pattern: &'static [u8] = Box::leak(
-    (0..LEN)
-      .map(|idx| (idx % 251) as u8)
-      .collect::<Vec<u8>>()
-      .into_boxed_slice(),
-  );
-  let mut sent = 0;
-  while sent < pattern.len() {
-    let (res, _) = block_on(&driver, driver.tcp_send_zc(&client, &pattern[sent..]));
+  let pattern: Vec<u8> = (0..LEN).map(|idx| (idx % 251) as u8).collect();
+  let drops = Rc::new(Cell::new(0usize));
+  let mut tx_buf = DropTrackBuf::new(pattern.clone(), Rc::clone(&drops));
+  let mut sent = 0usize;
+  while !tx_buf.is_done() {
+    let (res, back) = block_on(&driver, driver.tcp_send_zc(&client, tx_buf));
     let cnt = res.expect("zero-copy send failed");
     assert!(cnt > 0, "zero-copy send made no progress");
+    tx_buf = back;
+    tx_buf.advance(cnt);
     sent += cnt;
   }
   assert_eq!(sent, LEN);
+  drop(tx_buf);
+  assert_eq!(
+    drops.get(),
+    1,
+    "large zero-copy buffer must drop exactly once"
+  );
 
   let mut got = Vec::with_capacity(LEN);
   while got.len() < LEN {
@@ -391,42 +396,61 @@ fn tcp_send_zc_large_transfer_and_small_fallback() {
   block_on(&driver, driver.sock_close(server)).expect("server close failed");
 }
 
-/// Buffer that records its own release.
+/// Owned buffer that tracks exact drop count and supports slice advancement.
 struct DropTrackBuf {
   /// Payload handed to the kernel.
   data: Vec<u8>,
-  /// Set when this owner finally drops.
-  dropped: Rc<Cell<bool>>,
+  /// Consumed byte prefix across partial zero-copy sends.
+  off: usize,
+  /// Incremented each time an owner value drops.
+  drops: Rc<Cell<usize>>,
 }
 
 impl DropTrackBuf {
-  /// Builds `len` bytes of payload tracked by `dropped`.
-  fn new(len: usize, dropped: Rc<Cell<bool>>) -> Self {
+  /// Wraps `data` with drop counter `drops`.
+  fn new(data: Vec<u8>, drops: Rc<Cell<usize>>) -> Self {
     Self {
-      data: vec![0x5a; len],
-      dropped,
+      data,
+      off: 0,
+      drops,
     }
+  }
+
+  /// Advances past `cnt` transmitted bytes.
+  fn advance(&mut self, cnt: usize) {
+    let next = self
+      .off
+      .checked_add(cnt)
+      .expect("zero-copy advance overflowed");
+    assert!(next <= self.data.len(), "zero-copy advance exceeded buffer");
+    self.off = next;
+  }
+
+  /// Returns `true` once every byte has been handed off.
+  fn is_done(&self) -> bool {
+    self.off >= self.data.len()
   }
 }
 
 impl Drop for DropTrackBuf {
   fn drop(&mut self) {
-    self.dropped.set(true);
+    self.drops.set(self.drops.get() + 1);
   }
 }
 
-// SAFETY: the vector never moves while the token owns it, and `into_raw` moves
-// the whole owner into the token.
+// SAFETY: `data` stays at a fixed heap allocation across `into_raw` until
+// `from_raw` restores ownership to the caller, and `off <= data.len()` holds.
 unsafe impl IoBuf for DropTrackBuf {
   type Raw = Self;
 
   fn as_init(&self) -> &[u8] {
-    &self.data
+    &self.data[self.off..]
   }
 
   fn into_raw(self) -> (Self::Raw, *const u8, usize) {
-    let ptr = self.data.as_ptr();
-    let len = self.data.len();
+    let slice = self.as_init();
+    let ptr = slice.as_ptr();
+    let len = slice.len();
     (self, ptr, len)
   }
 
@@ -494,18 +518,24 @@ fn tcp_send_zc_drop_in_flight_holds_buf_until_notif() {
   const LEN: usize = 256 * 1024;
 
   // (1) A future that is never polled owns the payload until it is dropped.
-  let unpolled = Rc::new(Cell::new(false));
-  drop(driver.tcp_send_zc(&client, DropTrackBuf::new(LEN, Rc::clone(&unpolled))));
-  assert!(unpolled.get(), "an unpolled send kept its buffer");
+  let unpolled = Rc::new(Cell::new(0usize));
+  drop(driver.tcp_send_zc(
+    &client,
+    DropTrackBuf::new(vec![0x5a; LEN], Rc::clone(&unpolled)),
+  ));
+  assert_eq!(unpolled.get(), 1, "an unpolled send kept its buffer");
 
   // (2) A polled send is in flight when its future vanishes. The server does
   // not read yet, so its receive queue keeps the zero-copy skb references and
   // the notification is delayed until a drain starts.
-  let dropped = Rc::new(Cell::new(false));
+  let drops = Rc::new(Cell::new(0usize));
   let waker = Waker::noop();
   let mut cx = Context::from_waker(waker);
   let staged = {
-    let mut fut = pin!(driver.tcp_send_zc(&client, DropTrackBuf::new(LEN, Rc::clone(&dropped))));
+    let mut fut = pin!(driver.tcp_send_zc(
+      &client,
+      DropTrackBuf::new(vec![0x5a; LEN], Rc::clone(&drops))
+    ));
     assert!(
       fut.as_mut().poll(&mut cx).is_pending(),
       "zero-copy send finished before its stage-1 completion"
@@ -524,8 +554,9 @@ fn tcp_send_zc_drop_in_flight_holds_buf_until_notif() {
       driver.live_slot_cnt() > 0,
       "zero-copy send left no in-flight slot"
     );
-    assert!(
-      !dropped.get(),
+    assert_eq!(
+      drops.get(),
+      0,
       "buffer was released while the kernel still owned it"
     );
 
@@ -548,8 +579,9 @@ fn tcp_send_zc_drop_in_flight_holds_buf_until_notif() {
       driver.live_slot_cnt() > 0,
       "orphaned notification kept no in-flight slot"
     );
-    assert!(
-      !dropped.get(),
+    assert_eq!(
+      drops.get(),
+      0,
       "pending notification released the buffer early"
     );
   }
@@ -566,9 +598,10 @@ fn tcp_send_zc_drop_in_flight_holds_buf_until_notif() {
     (1..=LEN).contains(&drained),
     "zero-copy send transferred an unexpected byte count: {drained}"
   );
-  assert!(
-    dropped.get(),
-    "buffer was not released after the notification"
+  assert_eq!(
+    drops.get(),
+    1,
+    "buffer was not released once after the notification"
   );
 
   block_on(&driver, driver.sock_close(server)).expect("server close failed");
