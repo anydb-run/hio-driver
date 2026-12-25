@@ -8,7 +8,9 @@ use hio_trait::{
 #[cfg(all(feature = "uring", feature = "poll"))]
 use hio_trait::{TXT_FOREIGN_HANDLE, foreign_handle};
 
-use super::{LinuxDriver, LinuxSock, UnboundSock};
+use super::LinuxDriver;
+#[cfg(any(feature = "uring", feature = "poll"))]
+use super::{LinuxSock, UnboundSock};
 
 impl UdsHandlePassDriver for LinuxDriver {
   type RawHandle = RawFd;

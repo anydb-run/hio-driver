@@ -8,7 +8,9 @@ use hio_trait::{
 #[cfg(all(feature = "uring", feature = "poll"))]
 use hio_trait::{TXT_FOREIGN_HANDLE, foreign_handle};
 
-use super::{LinuxBufPool, LinuxDriver, LinuxManagedBuf, LinuxSock};
+use super::LinuxDriver;
+#[cfg(any(feature = "uring", feature = "poll"))]
+use super::{LinuxBufPool, LinuxManagedBuf, LinuxSock};
 
 impl UdpDriver for LinuxDriver {
   fn udp_bind(&self, sock: &Self::Sock, addr: SocketAddr) -> IoResult<()> {

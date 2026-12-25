@@ -74,6 +74,11 @@ impl LinuxDriver {
         let _ = buf_li;
         Err(unsupported(TXT_NO_FIXED_BUF))
       }
+      #[cfg(not(any(feature = "uring", feature = "poll")))]
+      _ => {
+        let _ = buf_li;
+        match *self {}
+      }
     }
   }
 
@@ -85,6 +90,8 @@ impl LinuxDriver {
       // Nothing was ever registered on the readiness loop.
       #[cfg(feature = "poll")]
       Self::Poll(_) => Ok(()),
+      #[cfg(not(any(feature = "uring", feature = "poll")))]
+      _ => match *self {},
     }
   }
 
@@ -116,6 +123,11 @@ impl LinuxDriver {
       }
       #[cfg(all(feature = "uring", feature = "poll"))]
       _ => Err(foreign_handle(TXT_FOREIGN_HANDLE)),
+      #[cfg(not(any(feature = "uring", feature = "poll")))]
+      _ => {
+        let _ = (buf_index, ptr, len, off);
+        match *self {}
+      }
     }
   }
 
@@ -147,6 +159,11 @@ impl LinuxDriver {
       }
       #[cfg(all(feature = "uring", feature = "poll"))]
       _ => Err(foreign_handle(TXT_FOREIGN_HANDLE)),
+      #[cfg(not(any(feature = "uring", feature = "poll")))]
+      _ => {
+        let _ = (buf_index, ptr, len, off);
+        match *self {}
+      }
     }
   }
 

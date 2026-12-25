@@ -8,10 +8,10 @@
 
 #[cfg(any(
   all(feature = "uring", feature = "poll"),
-  feature = "fs",
-  feature = "tcp",
-  feature = "uds",
-  feature = "udp"
+  all(
+    feature = "poll",
+    any(feature = "fs", feature = "tcp", feature = "uds", feature = "udp")
+  )
 ))]
 use std::{
   future::Future,
@@ -101,7 +101,10 @@ impl<A: Future<Output = T>, B: Future<Output = T>, T> Future for BackendFut<A, B
 }
 
 /// Future that maps one completed output, used where the handle type differs.
-#[cfg(any(feature = "fs", feature = "tcp", feature = "uds", feature = "udp"))]
+#[cfg(all(
+  feature = "poll",
+  any(feature = "fs", feature = "tcp", feature = "uds", feature = "udp")
+))]
 pub(super) struct Mapped<F, M> {
   /// Backend future being driven.
   fut: F,
@@ -110,7 +113,10 @@ pub(super) struct Mapped<F, M> {
 }
 
 /// Wraps `fut` so its output passes through `map`.
-#[cfg(any(feature = "fs", feature = "tcp", feature = "uds", feature = "udp"))]
+#[cfg(all(
+  feature = "poll",
+  any(feature = "fs", feature = "tcp", feature = "uds", feature = "udp")
+))]
 #[inline]
 pub(super) fn mapped<F: Future, M: FnOnce(F::Output) -> T, T>(fut: F, map: M) -> Mapped<F, M> {
   Mapped {
@@ -119,7 +125,10 @@ pub(super) fn mapped<F: Future, M: FnOnce(F::Output) -> T, T>(fut: F, map: M) ->
   }
 }
 
-#[cfg(any(feature = "fs", feature = "tcp", feature = "uds", feature = "udp"))]
+#[cfg(all(
+  feature = "poll",
+  any(feature = "fs", feature = "tcp", feature = "uds", feature = "udp")
+))]
 impl<F: Future, M: FnOnce(F::Output) -> T, T> Future for Mapped<F, M> {
   type Output = T;
 

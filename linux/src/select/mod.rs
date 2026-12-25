@@ -32,6 +32,8 @@ use cache::{URING_CACHE, UringCache, UringState};
 use hio_epoll::{EpollDriver, EpollPlatform, EpollWake};
 use hio_linux_sys::topo::LinuxTopo;
 use hio_posix::err::invalid_input;
+#[cfg(not(any(feature = "uring", feature = "poll")))]
+use hio_trait::ReactorKind;
 use hio_trait::{
   Cap, CoreId, DriverCfg, DriverPair, IoDriver, IoError, IoResult, Platform, RemoteWake, Topology,
 };
@@ -97,6 +99,10 @@ pub use net::{
 /// Message reported for an unrecognized `HIO_LINUX_BACKEND` value.
 const TXT_ENV_BACKEND: &str =
   "HIO_LINUX_BACKEND must be one of `auto`, `uring`, `io_uring`, `epoll` or `poll`";
+
+/// Message reported when neither `io_uring` nor `epoll` is compiled into this build.
+#[cfg(not(any(feature = "uring", feature = "poll")))]
+const TXT_NO_BACKEND: &str = "neither io_uring nor epoll backend is compiled into this build";
 
 /// Message reported when the `io_uring` backend is absent from this build.
 #[cfg(not(feature = "uring"))]
@@ -191,6 +197,8 @@ impl LinuxDriver {
       Self::Uring(_) => LinuxBackend::IoUring,
       #[cfg(feature = "poll")]
       Self::Poll(_) => LinuxBackend::Epoll,
+      #[cfg(not(any(feature = "uring", feature = "poll")))]
+      _ => match *self {},
     }
   }
 
@@ -237,6 +245,8 @@ impl LinuxDriver {
       Self::Poll(driver) => driver.live_slot_cnt(),
       #[cfg(all(feature = "poll", not(feature = "net")))]
       Self::Poll(_) => 0,
+      #[cfg(not(any(feature = "uring", feature = "poll")))]
+      _ => match *self {},
     }
   }
 }
@@ -288,6 +298,11 @@ impl LinuxDriver {
     #[cfg(all(feature = "poll", not(feature = "uring")))]
     {
       Self::make_poll(cfg)
+    }
+    #[cfg(not(any(feature = "uring", feature = "poll")))]
+    {
+      let _ = cfg;
+      Err(unsupported(TXT_NO_BACKEND))
     }
   }
 
@@ -447,6 +462,11 @@ impl IoDriver for LinuxDriver {
   /// follows the same gate as that implementation.
   #[cfg(all(not(feature = "uring"), feature = "poll"))]
   const CAP: Cap = EpollDriver::CAP.with_ktls(cfg!(all(feature = "tcp", feature = "ktls")));
+
+  /// Capabilities when neither runtime backend is compiled into a library build.
+  #[cfg(not(any(feature = "uring", feature = "poll")))]
+  const CAP: Cap =
+    Cap::new(ReactorKind::Bare).with_ktls(cfg!(all(feature = "tcp", feature = "ktls")));
 
   /// Effective capabilities of the loop this driver actually runs.
   ///

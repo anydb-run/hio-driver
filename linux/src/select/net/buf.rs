@@ -27,6 +27,8 @@ impl AsRef<[u8]> for LinuxManagedBuf {
       Self::Uring(buf) => buf.as_ref(),
       #[cfg(feature = "poll")]
       Self::Poll(buf) => buf.as_ref(),
+      #[cfg(not(any(feature = "uring", feature = "poll")))]
+      _ => match *self {},
     }
   }
 }
@@ -91,6 +93,11 @@ unsafe impl SetLen for LinuxManagedBuf {
         // SAFETY: forwarded from this method's contract.
         unsafe { SetLen::set_len(buf, len) };
       }
+      #[cfg(not(any(feature = "uring", feature = "poll")))]
+      _ => {
+        let _ = len;
+        match *self {}
+      }
     }
   }
 }
@@ -110,6 +117,8 @@ unsafe impl IoBufMut for LinuxManagedBuf {
       #[cfg(feature = "poll")]
       // SAFETY: forwarded from this method's contract to the backing block.
       Self::Poll(buf) => unsafe { IoBufMut::as_uninit(buf) },
+      #[cfg(not(any(feature = "uring", feature = "poll")))]
+      _ => match *self {},
     }
   }
 
@@ -120,6 +129,8 @@ unsafe impl IoBufMut for LinuxManagedBuf {
       Self::Uring(buf) => IoBufMut::buf_cap(buf),
       #[cfg(feature = "poll")]
       Self::Poll(buf) => IoBufMut::buf_cap(buf),
+      #[cfg(not(any(feature = "uring", feature = "poll")))]
+      _ => match *self {},
     }
   }
 

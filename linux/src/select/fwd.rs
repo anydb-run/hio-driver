@@ -8,6 +8,8 @@ macro_rules! forward {
       Self::Uring($driver) => $call,
       #[cfg(feature = "poll")]
       Self::Poll($driver) => $call,
+      #[cfg(not(any(feature = "uring", feature = "poll")))]
+      _ => match *$self {},
     }
   };
 }
@@ -21,6 +23,8 @@ macro_rules! forward_variant {
       Self::Uring($driver) => $out_ty::Uring($call),
       #[cfg(feature = "poll")]
       Self::Poll($driver) => $out_ty::Poll($call),
+      #[cfg(not(any(feature = "uring", feature = "poll")))]
+      _ => match *$self {},
     }
   };
 }
@@ -35,6 +39,8 @@ macro_rules! forward_map {
       Self::Uring($driver) => $call.map($out_ty::Uring),
       #[cfg(feature = "poll")]
       Self::Poll($driver) => $call.map($out_ty::Poll),
+      #[cfg(not(any(feature = "uring", feature = "poll")))]
+      _ => match *$self {},
     }
   };
 }
@@ -50,6 +56,8 @@ macro_rules! forward_enum {
       $ty::Uring($inner) => $call,
       #[cfg(feature = "poll")]
       $ty::Poll($inner) => $call,
+      #[cfg(not(any(feature = "uring", feature = "poll")))]
+      _ => match *$value {},
     }
   };
 }
@@ -64,6 +72,8 @@ macro_rules! forward_enum_or {
       $ty::Uring($inner) => $call,
       #[cfg(feature = "poll")]
       $ty::Poll(_) => $fallback,
+      #[cfg(not(any(feature = "uring", feature = "poll")))]
+      _ => match *$value {},
     }
   };
 }
@@ -88,6 +98,10 @@ macro_rules! forward_async {
     {
       let Self::Poll($driver) = $self;
       $call
+    }
+    #[cfg(not(any(feature = "uring", feature = "poll")))]
+    {
+      async move { match *$self {} }
     }
   }};
 }
@@ -126,6 +140,10 @@ macro_rules! forward_async_map {
       let Self::Poll($driver) = $self;
       $crate::select::fut::mapped($call, |$poll_pat| $map_poll)
     }
+    #[cfg(not(any(feature = "uring", feature = "poll")))]
+    {
+      async move { match *$self {} }
+    }
   }};
 }
 
@@ -156,6 +174,11 @@ macro_rules! forward_async_pair {
     {
       let (Self::Poll($driver), $ty::Poll($inner)) = ($self, $handle);
       $call
+    }
+    #[cfg(not(any(feature = "uring", feature = "poll")))]
+    {
+      let _ = $handle;
+      async move { match *$self {} }
     }
   }};
 }
@@ -198,6 +221,11 @@ macro_rules! forward_async_pair_map {
       let (Self::Poll($driver), $ty::Poll($inner)) = ($self, $handle);
       $crate::select::fut::mapped($call, |$poll_pat| $map_poll)
     }
+    #[cfg(not(any(feature = "uring", feature = "poll")))]
+    {
+      let _ = $handle;
+      async move { match *$self {} }
+    }
   }};
 }
 
@@ -236,6 +264,11 @@ macro_rules! forward_async_triple {
       let (Self::Poll($driver), $first_ty::Poll($first_in), $second_ty::Poll($second_in)) =
         ($self, $first, $second);
       $call
+    }
+    #[cfg(not(any(feature = "uring", feature = "poll")))]
+    {
+      let _ = ($first, $second);
+      async move { match *$self {} }
     }
   }};
 }
@@ -282,6 +315,11 @@ macro_rules! forward_async_triple_map {
         ($self, $first, $second);
       $crate::select::fut::mapped($call, |$poll_pat| $map_poll)
     }
+    #[cfg(not(any(feature = "uring", feature = "poll")))]
+    {
+      let _ = ($first, $second);
+      async move { match *$self {} }
+    }
   }};
 }
 
@@ -310,6 +348,11 @@ macro_rules! forward_pair_or {
       (Self::Poll($driver), $ty::Poll($inner)) => $call,
       #[cfg(all(feature = "uring", feature = "poll"))]
       _ => $or,
+      #[cfg(not(any(feature = "uring", feature = "poll")))]
+      _ => {
+        let _ = $handle;
+        match *$self {}
+      }
     }
   };
 }
@@ -332,6 +375,11 @@ macro_rules! forward_pair_map {
       (Self::Poll($driver), $handle_ty::Poll($inner)) => $call.map($out_ty::Poll),
       #[cfg(all(feature = "uring", feature = "poll"))]
       _ => Err(foreign_handle(TXT_FOREIGN_HANDLE)),
+      #[cfg(not(any(feature = "uring", feature = "poll")))]
+      _ => {
+        let _ = $handle;
+        match *$self {}
+      }
     }
   };
 }

@@ -8,9 +8,11 @@ use hio_trait::{BufResult, IoBuf, IoBufMut, IoResult, IoVecBuf, IoVecBufMut, Shu
 #[cfg(all(feature = "uring", feature = "poll"))]
 use hio_trait::{TXT_FOREIGN_HANDLE, foreign_handle};
 
-#[cfg(feature = "fs")]
+use super::LinuxDriver;
+#[cfg(all(feature = "fs", any(feature = "uring", feature = "poll")))]
 use super::LinuxFile;
-use super::{LinuxBufPool, LinuxDriver, LinuxManagedBuf, LinuxSock, UnboundSock};
+#[cfg(any(feature = "uring", feature = "poll"))]
+use super::{LinuxBufPool, LinuxManagedBuf, LinuxSock, UnboundSock};
 
 impl TcpDriver for LinuxDriver {
   fn tcp_bind(&self, sock: &Self::Sock, addr: SocketAddr) -> IoResult<()> {

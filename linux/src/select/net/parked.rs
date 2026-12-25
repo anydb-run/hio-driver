@@ -1,6 +1,8 @@
 //! Compact parked socket handle across Linux `io_uring` and `epoll` loops.
 
-use std::os::fd::{AsRawFd, OwnedFd, RawFd};
+#[cfg(feature = "uring")]
+use std::os::fd::OwnedFd;
+use std::os::fd::{AsRawFd, RawFd};
 #[cfg(all(feature = "uring", feature = "poll"))]
 use std::os::fd::{FromRawFd, IntoRawFd};
 #[cfg(all(feature = "uring", feature = "poll"))]
@@ -8,6 +10,7 @@ use std::{mem::forget, ptr::NonNull};
 
 #[cfg(feature = "poll")]
 use hio_epoll::EpollSock;
+#[cfg(feature = "uring")]
 use hio_trait::Domain;
 
 /// Compact 16-byte parked handle combining `io_uring` `(fd, domain)` and `epoll` `EpollSock`
@@ -170,6 +173,8 @@ impl AsRawFd for LinuxParked {
       Self::Uring { fd, .. } => fd.as_raw_fd(),
       #[cfg(feature = "poll")]
       Self::Poll(sock) => sock.raw_fd(),
+      #[cfg(not(any(feature = "uring", feature = "poll")))]
+      _ => match *self {},
     }
   }
 }

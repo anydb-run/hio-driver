@@ -145,6 +145,8 @@ impl LinuxSock {
       Self::Uring(sock) => sock.fixed_idx(),
       #[cfg(feature = "poll")]
       Self::Poll(_) => None,
+      #[cfg(not(any(feature = "uring", feature = "poll")))]
+      _ => match *self {},
     }
   }
 
@@ -159,6 +161,8 @@ impl LinuxSock {
       Self::Uring(sock) => sock.detach_fd(),
       #[cfg(feature = "poll")]
       Self::Poll(_) => None,
+      #[cfg(not(any(feature = "uring", feature = "poll")))]
+      _ => match *self {},
     }
   }
 
@@ -171,6 +175,8 @@ impl LinuxSock {
       Self::Uring(_) => false,
       #[cfg(feature = "poll")]
       Self::Poll(sock) => sock.clear_read_ready(),
+      #[cfg(not(any(feature = "uring", feature = "poll")))]
+      _ => match *self {},
     }
   }
 }
@@ -211,6 +217,8 @@ impl LinuxBufPool {
       Self::Uring(pool) => pool.live_arena_cnt(),
       #[cfg(feature = "poll")]
       Self::Poll(pool) => pool.total_arena_cnt(),
+      #[cfg(not(any(feature = "uring", feature = "poll")))]
+      _ => match *self {},
     }
   }
 
@@ -235,6 +243,8 @@ impl LinuxBufPool {
       Self::Uring(pool) => pool.acquire().map(LinuxManagedBuf::Uring),
       #[cfg(feature = "poll")]
       Self::Poll(pool) => pool.acquire().map(LinuxManagedBuf::Poll),
+      #[cfg(not(any(feature = "uring", feature = "poll")))]
+      _ => match *self {},
     }
   }
 
@@ -282,6 +292,11 @@ impl LinuxDriver {
       Self::Poll(driver) => driver
         .sock_adopt(EpollUnboundSock::from_raw(fd, domain, SockType::Stream))
         .map(LinuxSock::Poll),
+      #[cfg(not(any(feature = "uring", feature = "poll")))]
+      _ => {
+        let _ = (fd, domain);
+        match *self {}
+      }
     }
   }
 
@@ -333,7 +348,10 @@ impl LinuxDriver {
     let parked = parked.into_kind();
     #[cfg(all(feature = "uring", feature = "poll"))]
     type Variant = LinuxParkedKind;
-    #[cfg(not(all(feature = "uring", feature = "poll")))]
+    #[cfg(all(
+      any(feature = "uring", feature = "poll"),
+      not(all(feature = "uring", feature = "poll"))
+    ))]
     type Variant = LinuxParked;
 
     match parked {
@@ -399,6 +417,11 @@ impl NetDriver for LinuxDriver {
       Self::Poll(driver) => driver
         .buf_pool_new(buf_cap, buf_len)
         .map(LinuxBufPool::Poll),
+      #[cfg(not(any(feature = "uring", feature = "poll")))]
+      _ => {
+        let _ = (buf_cap, buf_len);
+        match *self {}
+      }
     }
   }
 

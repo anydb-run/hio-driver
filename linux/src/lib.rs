@@ -7,9 +7,6 @@
 //! handle type is an enum over the compiled backends, so a caller sees a single
 //! API no matter which loop serves the process.
 
-#[cfg(all(target_os = "linux", not(any(feature = "uring", feature = "poll"))))]
-compile_error!("hio_linux requires at least one of the `uring` or `poll` features on Linux");
-
 /// Native-platform gate for the backend implementation.
 #[cfg(target_os = "linux")]
 pub mod platform {
