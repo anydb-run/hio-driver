@@ -1204,12 +1204,27 @@ fn verify_udp_dual_stack_on(driver: &LinuxDriver) {
   assert_eq!(&got[..n], b"conn4");
 
   // 7. v6_only = Some(true) strictly isolates IPv4 destinations.
+  let err_conn = driver
+    .udp_connect(&c6, c4_addr)
+    .expect_err("v6_only=true socket must reject IPv4 connect");
   assert!(
-    driver.udp_connect(&c6, c4_addr).is_err(),
-    "v6_only=true socket must reject IPv4 connect"
+    err_conn.kind() == ErrorKind::InvalidInput
+      || matches!(
+        err_conn.raw_os_error(),
+        Some(libc::EAFNOSUPPORT | libc::EINVAL | libc::ENETUNREACH)
+      ),
+    "unexpected v6_only=true udp_connect error: {err_conn}"
   );
   let (res, _) = block_on(driver, driver.udp_send_to(&c6, b"no".to_vec(), c4_addr));
-  assert!(res.is_err(), "v6_only=true socket must reject IPv4 send_to");
+  let err_send = res.expect_err("v6_only=true socket must reject IPv4 send_to");
+  assert!(
+    err_send.kind() == ErrorKind::InvalidInput
+      || matches!(
+        err_send.raw_os_error(),
+        Some(libc::EAFNOSUPPORT | libc::EINVAL | libc::ENETUNREACH)
+      ),
+    "unexpected v6_only=true udp_send_to error: {err_send}"
+  );
   // Sending from IPv4 to a v6_only=true listener port must not arrive on c6.
   let c6_v4_target = SocketAddr::from((Ipv4Addr::LOCALHOST, c6_addr.port()));
   let _ = block_on(

@@ -662,10 +662,9 @@ fn verify_tcp_dual_stack_on(driver: &LinuxDriver) {
   };
   let rejected_c4 = open_client(driver);
   let v4_target = SocketAddr::from((Ipv4Addr::LOCALHOST, v6_only_addr.port()));
-  assert!(
-    block_on(driver, driver.tcp_connect(&rejected_c4, v4_target)).is_err(),
-    "IPv4 client must not connect to v6_only=true listener"
-  );
+  let err_c4 = block_on(driver, driver.tcp_connect(&rejected_c4, v4_target))
+    .expect_err("IPv4 client must not connect to v6_only=true listener");
+  assert_eq!(err_c4.raw_os_error(), Some(libc::ECONNREFUSED));
   let rejected_c6 = driver
     .sock_adopt(
       driver
@@ -673,9 +672,15 @@ fn verify_tcp_dual_stack_on(driver: &LinuxDriver) {
         .expect("v6_only client open"),
     )
     .expect("v6_only client adopt");
+  let err_c6 = block_on(driver, driver.tcp_connect(&rejected_c6, l4_addr))
+    .expect_err("v6_only=true client must reject IPv4 destination");
   assert!(
-    block_on(driver, driver.tcp_connect(&rejected_c6, l4_addr)).is_err(),
-    "v6_only=true client must reject IPv4 destination"
+    err_c6.kind() == io::ErrorKind::InvalidInput
+      || matches!(
+        err_c6.raw_os_error(),
+        Some(libc::EAFNOSUPPORT | libc::EINVAL | libc::ENETUNREACH)
+      ),
+    "unexpected v6_only=true connect error: {err_c6}"
   );
 
   block_on(driver, driver.sock_close(rejected_c6)).expect("rejected_c6 close");

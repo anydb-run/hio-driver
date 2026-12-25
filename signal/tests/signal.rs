@@ -20,7 +20,7 @@ use std::{
   time::{Duration, Instant},
 };
 
-use hio_exec::{Executor, select, yield_now};
+use hio_exec::{Executor, yield_now};
 use hio_mock::MockDriver;
 use hio_signal::{
   Control, ControlEvent, ReloadFlag, ShutdownFlag, Signal, SignalError, ctrl_c, reload, shutdown,
@@ -761,11 +761,14 @@ fn shutdown_wait_resolves_immediately_when_already_set() {
   let (_driver, exec) = setup();
   let flag = ShutdownFlag::new();
   flag.set();
-  let start = Instant::now();
+  let waker = Waker::noop();
+  let mut cx = Context::from_waker(waker);
+  let mut wait_fut = flag.wait();
+  assert_eq!(Pin::new(&mut wait_fut).poll(&mut cx), Poll::Ready(()));
+  drop(wait_fut);
   exec.block_on(async {
     flag.wait().await;
   });
-  assert!(start.elapsed() < Duration::from_secs(1));
 }
 
 #[test]
@@ -817,9 +820,15 @@ fn shutdown_wait_wakes_multiple_concurrent_waiters() {
   }
 
   let trigger = flag.clone();
+  let done_check = Rc::clone(&done);
   let t = exec.spawn(async move {
     yield_now().await;
     yield_now().await;
+    assert_eq!(
+      done_check.get(),
+      0,
+      "waiters must stay parked until ShutdownFlag::set"
+    );
     trigger.set();
   });
 
@@ -856,13 +865,22 @@ fn shutdown_wait_cancel_and_reset_keep_semantics() {
   assert!(Pin::new(&mut wait_again).poll(&mut cx).is_pending());
   drop(wait_again);
 
-  let flag_a = flag.clone();
+  let fired = Rc::new(Cell::new(false));
+  let fired_in = Rc::clone(&fired);
+  let flag_set = flag.clone();
+  let trigger = exec.spawn(async move {
+    yield_now().await;
+    assert!(!flag_set.hit());
+    fired_in.set(true);
+    flag_set.set();
+  });
   exec.block_on(async {
-    let _ = select(flag_a.wait(), async {
-      yield_now().await;
-      flag.set();
-    })
-    .await;
+    flag.wait().await;
+    assert!(
+      fired.get(),
+      "wait must not resolve before post-reset set() fires"
+    );
+    trigger.await.expect("post-reset trigger task");
   });
   assert!(flag.hit());
 }

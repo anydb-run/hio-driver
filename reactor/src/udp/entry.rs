@@ -57,8 +57,9 @@ pub fn udp_connect<H: ReactorHost>(driver: &H, sock: &Sock<H>, addr: SocketAddr)
   // is a live socket descriptor this loop owns.
   let res = unsafe { connect(fd, sa.as_ptr(), sa.addr_len()) };
   if res < 0 {
+    let err = last_os_err();
     sock.set_cached_peer(sock_peer(fd).ok().flatten());
-    Err(last_os_err())
+    Err(err)
   } else {
     sock.set_cached_peer(Some(addr));
     Ok(())

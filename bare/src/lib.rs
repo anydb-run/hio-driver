@@ -13,9 +13,9 @@
 //! never takes a lock that a producer could hold across a sleep.
 //!
 //! Board services beyond the completion rings are optional domain hooks:
-//! [`BareBlkVolumeHook`] for bulk scans and mount snapshots, [`BareShmHook`]
-//! for reserved shared pages, [`BareProcHook`] for isolated tasks,
-//! [`BareConsoleHook`] for terminals and [`BareSignalHook`] for interrupt
+//! `BareBlkVolumeHook` for bulk scans and mount snapshots, `BareShmHook`
+//! for reserved shared pages, `BareProcHook` for isolated tasks,
+//! `BareConsoleHook` for terminals and `BareSignalHook` for interrupt
 //! bitmaps. A driver without a mounted hook reports that capability as
 //! unsupported instead of failing at run time.
 //!

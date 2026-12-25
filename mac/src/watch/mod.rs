@@ -9,224 +9,51 @@
 //! empty `name`; the caller re-scans with
 //! [`FsBulkDirDriver`](hio_trait::FsBulkDirDriver).
 
+mod guard;
+mod state;
+
+#[cfg(test)]
+use std::task::Waker;
 use std::{
   cell::{Cell, RefCell},
   future::poll_fn,
   io,
   os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd},
   rc::{Rc, Weak},
-  task::{Poll, Waker},
+  task::Poll,
 };
 
+use guard::{DirWaitGuard, ProcWaitGuard, RawWaitGuard};
 #[cfg(feature = "net")]
 use hio_posix::err::invalid_input;
 use hio_posix::{
   err::{interrupted, last_os_err, retry_eintr},
   fs::path_to_cstring,
 };
-use hio_slab::{
-  GenSlab, ReadyKey,
-  wait::{WaitId, WaitSet},
-};
+#[cfg(test)]
+use hio_slab::ReadyKey;
+use hio_slab::wait::{WaitId, WaitSet};
 use hio_trait::{
   DirEvent, DirEventKind, IoError, IoResult, PathOwned, PathView, ProcExitStatus, RawPollKind,
   RawPollReady, TXT_FOREIGN_WATCH, WatchDriver, WatchFilter, foreign_handle,
 };
 use libc::{
-  ENOENT, ESRCH, EV_ADD, EV_CLEAR, EV_DELETE, EV_EOF, EV_ERROR, EV_ONESHOT, EV_UDATA_SPECIFIC,
-  EVFILT_PROC, EVFILT_READ, EVFILT_VNODE, EVFILT_WRITE, NOTE_ATTRIB, NOTE_DELETE, NOTE_EXIT,
-  NOTE_EXITSTATUS, NOTE_EXTEND, NOTE_RENAME, NOTE_WRITE, O_CLOEXEC, O_EVTONLY, WEXITSTATUS,
-  WIFSIGNALED, WTERMSIG, c_int, kevent64_s, open, pid_t, waitpid,
+  ENOENT, ESRCH, EV_ADD, EV_CLEAR, EV_ONESHOT, EV_UDATA_SPECIFIC, EVFILT_PROC, EVFILT_READ,
+  EVFILT_VNODE, EVFILT_WRITE, NOTE_ATTRIB, NOTE_DELETE, NOTE_EXIT, NOTE_EXITSTATUS, NOTE_EXTEND,
+  NOTE_RENAME, NOTE_WRITE, O_CLOEXEC, O_EVTONLY, c_int, kevent64_s, open, pid_t, waitpid,
 };
+#[cfg(test)]
+pub(crate) use state::WatchKind;
+pub(crate) use state::{WatchState, apply_close};
+use state::{decode_proc_status, filter_to_vnode_flag, kind_wakers};
 
-use crate::kqueue::{DriverInner, EMPTY_EVENT, MacDriver, WATCH_UDATA_BIT, defer_watch_close};
+#[cfg(test)]
+use crate::kqueue::WATCH_UDATA_BIT;
+use crate::kqueue::{DriverInner, EMPTY_EVENT, MacDriver, defer_watch_close};
 
 /// Message returned when a raw-descriptor watch targets a socket of this loop.
 #[cfg(feature = "net")]
 const TXT_RAW_FD_OWNED: &str = "descriptor is already registered as a socket of this loop";
-
-/// Maps `WatchFilter` bitmask to XNU `EVFILT_VNODE` note flags.
-const fn filter_to_vnode_flag(filter: WatchFilter) -> u32 {
-  let mut out = 0u32;
-  if filter.contains_write() || filter.contains_create() || filter.contains_remove() {
-    out |= NOTE_WRITE | NOTE_EXTEND | NOTE_DELETE;
-  }
-  if filter.contains_rename() {
-    // XNU reports a renamed directory entry as `NOTE_WRITE` on the containing
-    // directory; `NOTE_RENAME` only covers a rename of the watched vnode
-    // itself. Subscribe both so a rename-only watch still sees entry renames.
-    out |= NOTE_WRITE | NOTE_RENAME;
-  }
-  if filter.contains_attrib() {
-    out |= NOTE_ATTRIB;
-  }
-  out
-}
-
-/// Decodes XNU `EVFILT_PROC` `NOTE_EXITSTATUS` payload (encoded like `waitpid`).
-fn decode_proc_status(raw_data: i64) -> ProcExitStatus {
-  let st = raw_data as c_int;
-  if WIFSIGNALED(st) {
-    ProcExitStatus::Signaled(WTERMSIG(st))
-  } else {
-    ProcExitStatus::Exited(WEXITSTATUS(st))
-  }
-}
-
-/// Payload of one live watch slot.
-enum WatchKind {
-  /// Directory watch state.
-  Dir {
-    pending_flag: u32,
-    err: Option<c_int>,
-    /// Parked waiters, each named by a stable wait token.
-    wait: WaitSet,
-  },
-  /// Process-exit watch state.
-  Proc {
-    res: Option<Result<i64, c_int>>,
-    waker: Option<Waker>,
-  },
-  /// Raw-descriptor watch state.
-  Raw {
-    ready: RawPollReady,
-    done: bool,
-    err: Option<c_int>,
-    waker: Option<Waker>,
-  },
-}
-
-/// Per-driver watch table routed from `kqueue` events matching [`WATCH_UDATA_BIT`].
-///
-/// Slots are dense and generation tagged: a token names its slot index and the
-/// generation that slot held when the token was handed out, so a late kernel
-/// event for a released interest can never revive the next registration at the
-/// same index. The generation bookkeeping lives in [`GenSlab`]; this table only
-/// adds the tag that keeps a watch token apart from a socket key.
-pub(crate) struct WatchState {
-  /// Live slots, keyed by the packed index and generation.
-  slot_li: GenSlab<WatchKind>,
-}
-
-impl WatchState {
-  /// Empty watch table that opens its first slot on demand.
-  pub(crate) fn new() -> Self {
-    Self {
-      slot_li: GenSlab::new(),
-    }
-  }
-
-  /// Whether any watch slot is currently registered.
-  #[inline]
-  pub(crate) fn is_empty(&self) -> bool {
-    self.slot_li.is_empty()
-  }
-
-  /// Empty watch table whose first handout starts at `r#gen`.
-  #[cfg(test)]
-  fn with_gen(r#gen: u32) -> Self {
-    Self {
-      slot_li: GenSlab::with_gen(r#gen),
-    }
-  }
-
-  /// Key encoded in a watch token, or `None` for a value that is not ours.
-  #[inline]
-  fn token_key(token: u64) -> Option<ReadyKey> {
-    ((token & WATCH_UDATA_BIT) != 0).then(|| ReadyKey::decode(token & !WATCH_UDATA_BIT))
-  }
-
-  /// Reserves one free slot for `kind` and returns its tagged token.
-  fn alloc(&mut self, kind: WatchKind) -> u64 {
-    WATCH_UDATA_BIT | self.slot_li.insert(kind).encode()
-  }
-
-  /// Borrows the live slot named by `token`.
-  fn get_mut(&mut self, token: u64) -> Option<&mut WatchKind> {
-    self.slot_li.get_mut(Self::token_key(token)?)
-  }
-
-  /// Releases the live slot named by `token` and returns its payload.
-  ///
-  /// A token whose generation no longer matches names a released slot and is
-  /// rejected without touching the current registration.
-  fn remove(&mut self, token: u64) -> Option<WatchKind> {
-    self.slot_li.remove(Self::token_key(token)?)
-  }
-
-  /// Records one kernel report and wakes the parked task.
-  pub(crate) fn on_event(&mut self, ev: &kevent64_s, out_waker_li: &mut Vec<Waker>) {
-    let Some(kind) = self.get_mut(ev.udata) else {
-      return;
-    };
-    let is_err = (ev.flags & EV_ERROR) != 0 && ev.data != 0;
-    let waker = match kind {
-      WatchKind::Dir {
-        pending_flag,
-        err,
-        wait,
-      } => {
-        if is_err {
-          *err = Some(ev.data as c_int);
-        } else {
-          *pending_flag |= ev.fflags;
-        }
-        wait.drain(out_waker_li);
-        None
-      }
-      WatchKind::Proc { res, waker } => {
-        if res.is_none() {
-          *res = Some(if is_err {
-            Err(ev.data as c_int)
-          } else {
-            Ok(ev.data)
-          });
-        }
-        waker.take()
-      }
-      WatchKind::Raw {
-        ready,
-        done,
-        err,
-        waker,
-      } => {
-        if is_err {
-          *err = Some(ev.data as c_int);
-          ready.err = true;
-        } else {
-          if ev.filter == EVFILT_READ {
-            ready.readable = true;
-          } else if ev.filter == EVFILT_WRITE {
-            ready.writable = true;
-          }
-          if (ev.flags & EV_EOF) != 0 {
-            ready.hup = true;
-            if ev.fflags != 0 {
-              ready.err = true;
-            }
-          }
-        }
-        *done = true;
-        waker.take()
-      }
-    };
-    if let Some(w) = waker {
-      out_waker_li.push(w);
-    }
-  }
-}
-
-/// Moves every waker of a released watch payload into `out_li`.
-fn kind_wakers(kind: WatchKind, out_li: &mut Vec<Waker>) {
-  match kind {
-    WatchKind::Dir { mut wait, .. } => wait.drain(out_li),
-    WatchKind::Proc { waker, .. } | WatchKind::Raw { waker, .. } => {
-      if let Some(waker) = waker {
-        out_li.push(waker);
-      }
-    }
-  }
-}
 
 /// Directory watch handle registered on one [`MacDriver`]'s `kqueue`.
 pub struct MacDirWatch {
@@ -275,13 +102,6 @@ impl MacDirWatch {
     // no `EV_DELETE` is issued.
     drop(self.dir_fd.take());
     drop(stale_li);
-  }
-}
-
-/// Removes one queued watch slot and moves its parked wakers into `out_li`.
-pub(super) fn apply_close(inner: &mut DriverInner, token: u64, out_li: &mut Vec<Waker>) {
-  if let Some(kind) = inner.watch.remove(token) {
-    kind_wakers(kind, out_li);
   }
 }
 
@@ -345,155 +165,6 @@ fn push_flag_event(watch: &MacDirWatch, flag: u32, out_li: &mut Vec<DirEvent>) -
     });
   }
   out_li.len() - before
-}
-
-/// Clears the waker of a cancelled [`WatchDriver::dir_watch_next`] call.
-struct DirWaitGuard<'a> {
-  driver: &'a MacDriver,
-  token: u64,
-  /// Registration this future wrote, so a guard only clears its own; `None`
-  /// while it never parked.
-  wait: WaitId,
-}
-
-impl Drop for DirWaitGuard<'_> {
-  fn drop(&mut self) {
-    if matches!(self.wait, WaitId::None) {
-      return;
-    }
-    let mut stale: Option<Waker> = None;
-    if let Ok(mut inner) = self.driver.inner().try_borrow_mut()
-      && let Some(WatchKind::Dir { wait, .. }) = inner.watch.get_mut(self.token)
-    {
-      stale = wait.remove(self.wait);
-    }
-    drop(stale);
-  }
-}
-
-struct ProcWaitGuard<'a> {
-  driver: &'a MacDriver,
-  token: u64,
-  pid: u32,
-  done: bool,
-}
-
-impl Drop for ProcWaitGuard<'_> {
-  fn drop(&mut self) {
-    let mut stale_li = Vec::new();
-    let mut already_delivered = false;
-    match self.driver.inner().try_borrow_mut() {
-      Ok(mut inner) => {
-        if let Some(kind) = inner.watch.remove(self.token) {
-          match kind {
-            WatchKind::Proc { res, waker } => {
-              if let Some(waker) = waker {
-                stale_li.push(waker);
-              }
-              already_delivered = res.is_some();
-            }
-            other => kind_wakers(other, &mut stale_li),
-          }
-        }
-      }
-      Err(_) => {
-        // The loop is busy for the duration of one harvest or poll, so the slot
-        // removal waits for its next turn: `WatchState` has no idle reclaim,
-        // and a slot skipped here would leak for the loop's whole life.
-        defer_watch_close(&Rc::downgrade(self.driver.inner()), self.token, None);
-      }
-    }
-    drop(stale_li);
-    if !self.done && !already_delivered {
-      let ev = kevent64_s {
-        ident: u64::from(self.pid),
-        filter: EVFILT_PROC,
-        flags: EV_DELETE | EV_UDATA_SPECIFIC,
-        fflags: 0,
-        data: 0,
-        udata: self.token,
-        ext: [0, 0],
-      };
-      let _ = self.driver.submit_change_sync(&[ev]);
-    }
-  }
-}
-
-struct RawWaitGuard<'a> {
-  driver: &'a MacDriver,
-  token: u64,
-  handle: RawFd,
-  need_del_read: bool,
-  need_del_write: bool,
-}
-
-impl Drop for RawWaitGuard<'_> {
-  fn drop(&mut self) {
-    let mut stale_li = Vec::new();
-    match self.driver.inner().try_borrow_mut() {
-      Ok(mut inner) => {
-        if let Some(kind) = inner.watch.remove(self.token) {
-          match kind {
-            WatchKind::Raw {
-              ready,
-              done,
-              err,
-              waker,
-            } => {
-              if let Some(waker) = waker {
-                stale_li.push(waker);
-              }
-              if done && err.is_none() {
-                if ready.readable {
-                  self.need_del_read = false;
-                }
-                if ready.writable {
-                  self.need_del_write = false;
-                }
-              }
-            }
-            other => kind_wakers(other, &mut stale_li),
-          }
-        }
-      }
-      Err(_) => {
-        // The loop is busy for the duration of one harvest or poll, so the slot
-        // removal waits for its next turn: `WatchState` has no idle reclaim,
-        // and a slot skipped here would leak for the loop's whole life.
-        defer_watch_close(&Rc::downgrade(self.driver.inner()), self.token, None);
-      }
-    }
-    drop(stale_li);
-    let mut del_li = [EMPTY_EVENT; 2];
-    let mut del_cnt = 0;
-    if self.need_del_read {
-      del_li[del_cnt] = kevent64_s {
-        ident: self.handle as u64,
-        filter: EVFILT_READ,
-        flags: EV_DELETE | EV_UDATA_SPECIFIC,
-        fflags: 0,
-        data: 0,
-        udata: self.token,
-        ext: [0, 0],
-      };
-      del_cnt += 1;
-    }
-    if self.need_del_write {
-      del_li[del_cnt] = kevent64_s {
-        ident: self.handle as u64,
-        filter: EVFILT_WRITE,
-        flags: EV_DELETE | EV_UDATA_SPECIFIC,
-        fflags: 0,
-        data: 0,
-        udata: self.token,
-        ext: [0, 0],
-      };
-      del_cnt += 1;
-    }
-    if del_cnt != 0 {
-      let _ = self.driver.submit_change_sync(&del_li[..del_cnt]);
-    }
-  }
 }
 
 impl WatchDriver for MacDriver {
@@ -802,5 +473,5 @@ impl WatchDriver for MacDriver {
 }
 
 #[cfg(test)]
-#[path = "../tests/unit/watch.rs"]
+#[path = "../../tests/unit/watch.rs"]
 pub(crate) mod test;
