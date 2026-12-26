@@ -17,9 +17,9 @@
 //!   buffers with an explicit capacity cap, and [`SpillFile`] keeps one
 //!   persistent `O_DIRECT` file handle for aligned sequential appends and
 //!   random positional reads into borrowed [`FixedBuf`] slots.
-//! - [`send_file`] joins a file and a socket only when both belong to the same
-//!   driver, and [`send_file_fallback`] copies through a buffer pool for a
-//!   backend without a kernel send-file call.
+//! - [`send_file`] and [`send_file_exact`] join a file and a socket only when
+//!   both belong to the same driver, and [`send_file_fallback`] copies through
+//!   a buffer pool for a backend without a kernel send-file call.
 //!
 //! Every path parameter keeps its own lifetime, so a path built in a short-lived
 //! local can be handed to any operation without extending a driver borrow.
@@ -64,5 +64,5 @@ pub use sched::{
   DEFAULT_MAX_INFLIGHT_COST, IoClass, IoClassCfg, IoOpKind, IoPermit, IoPermitFut, IoSched,
   MAX_IO_CLASS,
 };
-pub use send_file::{send_file, send_file_fallback};
+pub use send_file::{send_file, send_file_exact, send_file_fallback};
 pub use spill::{SpillFile, SpillRange};

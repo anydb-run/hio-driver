@@ -59,6 +59,31 @@ where
   Ok(done)
 }
 
+/// Transfers exactly `len` bytes of `file` from `off` to `sock` through the kernel.
+///
+/// Reuses [`send_file`] so short writes and [`ErrorKind::Interrupted`] retries
+/// continue from the last accepted byte. Unlike [`send_file`], reaching end of
+/// file before all `len` bytes are moved fails explicitly with
+/// [`ErrorKind::UnexpectedEof`] rather than returning a partial byte count.
+///
+/// # Errors
+///
+/// Returns [`FsError::DriverMismatch`] when the file and socket belong to
+/// different drivers, [`ErrorKind::UnexpectedEof`] when the transfer stops
+/// short of `len`, and any underlying driver failure unchanged.
+pub async fn send_file_exact<D, F, S>(file: &F, sock: &S, off: u64, len: u64) -> IoResult<()>
+where
+  D: SendFileDriver,
+  F: AsDriverFile<D>,
+  S: AsDriverSock<D>,
+{
+  let done = send_file(file, sock, off, len).await?;
+  if done < len {
+    return Err(IoError::new(ErrorKind::UnexpectedEof));
+  }
+  Ok(())
+}
+
 /// Copies `len` bytes of `file` from `off` into `sock` through pooled blocks.
 ///
 /// This is the portable path for a backend without a kernel send-file call, or
