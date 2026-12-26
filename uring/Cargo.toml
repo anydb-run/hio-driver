@@ -69,11 +69,6 @@ path = "../linux_sys"
 version = "0.2.2"
 path = "../posix"
 
-[target."cfg(target_os = \"linux\")".dependencies.hio_queue]
-version = "0.2.2"
-path = "../../core/queue"
-default-features = false
-
 [dev-dependencies.hio_test_support]
 path = "../../core/test/test_support"
 version = "0.1.0"

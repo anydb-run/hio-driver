@@ -254,7 +254,6 @@ dependencies = [
  "hio_fsblock",
  "hio_linux_sys",
  "hio_posix",
- "hio_queue",
  "hio_slab",
  "hio_test_support",
  "hio_trait",
