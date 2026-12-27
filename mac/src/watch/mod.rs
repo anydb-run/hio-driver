@@ -39,7 +39,7 @@ use libc::{
   NOTE_RENAME, NOTE_WRITE, O_CLOEXEC, O_EVTONLY, c_int, kevent64_s, open, pid_t, waitpid,
 };
 pub(crate) use state::{WatchState, apply_close};
-use state::{decode_proc_status, filter_to_vnode_flag, kind_wakers};
+use state::{WatchKind, decode_proc_status, filter_to_vnode_flag, kind_wakers};
 
 use crate::kqueue::{DriverInner, EMPTY_EVENT, MacDriver, defer_watch_close};
 

@@ -22,8 +22,8 @@ use hio_reactor::{ReactorHost, ReactorInner};
 #[cfg(feature = "net")]
 use hio_slab::ReadyKey;
 #[cfg(any(feature = "fs", feature = "watch"))]
-use hio_trait::IoDriver;
-use hio_trait::{AuxDrain, DriverCfg, ErrorKind, IoError, IoResult};
+use hio_trait::{ErrorKind, IoDriver};
+use hio_trait::{AuxDrain, DriverCfg, IoError, IoResult};
 #[cfg(feature = "net")]
 use ihash::{HashMap, HashMapExt};
 #[cfg(feature = "watch")]
