@@ -7,13 +7,9 @@
 //! [`hio_fsblock::FsPool`]. The generic operation bodies live in
 //! [`hio_fsblock::op`], so this module only binds the driver to that engine.
 
-#[cfg(feature = "tcp")]
-use std::os::fd::OwnedFd;
-use std::{cell::RefCell, rc::Rc};
+use std::{cell::RefCell, os::fd::OwnedFd, rc::Rc};
 
-#[cfg(feature = "tcp")]
-use hio_fsblock::op;
-use hio_fsblock::{FsBlockHost, FsPool};
+use hio_fsblock::{FsBlockHost, FsPool, op};
 use hio_trait::IoResult;
 
 use crate::epoll::{DriverInner, EpollDriver};
@@ -40,6 +36,11 @@ impl FsBlockHost for EpollDriver {
 }
 
 impl EpollDriver {
+  /// Adopts a file without reopening it. An error drops the owned descriptor.
+  pub fn file_from_owned_fd(&self, fd: OwnedFd) -> IoResult<EpollFile> {
+    op::file_from_owned_fd(self, fd).map(EpollFile::from_block)
+  }
+
   /// Adopts the descriptor of `file` for one send-file operation of this loop.
   #[cfg(feature = "tcp")]
   pub(crate) fn file_target(&self, file: &EpollFile) -> IoResult<Rc<OwnedFd>> {

@@ -109,7 +109,28 @@ impl<const WRITE: bool> UringOp for FixedIoAtOp<WRITE> {
   }
 }
 
+// Keep direct handles on the ring. If the status flags are unavailable,
+// fail adoption rather than risking a blocking inline transfer.
+fn prepare_file(raw: RawFd) -> IoResult<bool> {
+  let flags = retry_eintr(|| {
+    // SAFETY: the caller holds the open descriptor throughout this query.
+    unsafe { libc::fcntl(raw, libc::F_GETFL) }
+  })?;
+  set_cloexec(raw)?;
+  Ok(flags & libc::O_DIRECT != 0)
+}
+
 impl UringDriver {
+  /// Adopts a file without reopening it. An error drops the owned descriptor.
+  pub fn file_from_owned_fd(&self, fd: OwnedFd) -> IoResult<UringFile> {
+    let direct = prepare_file(fd.as_raw_fd())?;
+    Ok(self.adopt_file(fd, direct))
+  }
+
+  fn adopt_file(&self, fd: OwnedFd, direct: bool) -> UringFile {
+    UringFile::from_owned_fd(fd, Rc::downgrade(&self.inner), &self.fixed_fd_on, direct)
+  }
+
   /// Submits a positional read into registered fixed buffer `buf_index`.
   ///
   /// # Safety
@@ -193,25 +214,11 @@ impl FsExtDriver for UringDriver {
 
   unsafe fn file_from_raw(&self, raw: Self::RawHandle) -> IoResult<Self::File> {
     check_raw_fd(raw)?;
-    // SAFETY: `raw` is a live file descriptor exclusively adopted below after
-    // `check_raw_fd` proved it open.
+    let direct = prepare_file(raw)?;
+    // SAFETY: the caller transfers the live descriptor only on success.
+    // All fallible checks ran while the caller still owned it.
     let owned = unsafe { OwnedFd::from_raw_fd(raw) };
-    set_cloexec(owned.as_raw_fd())?;
-    // The adopted descriptor may have been opened unbuffered, and nothing in this
-    // interface says so, so the flag is read back from the descriptor. A direct
-    // handle keeps the ring: an inline transfer would wait on the device inside
-    // the loop instead of on a kernel worker.
-    let flags = retry_eintr(|| {
-      // SAFETY: `owned` is a live descriptor, and `F_GETFL` only reads its flags.
-      unsafe { libc::fcntl(owned.as_raw_fd(), libc::F_GETFL) }
-    });
-    let direct = matches!(flags, Ok(flags) if flags & libc::O_DIRECT != 0);
-    Ok(UringFile::from_owned_fd(
-      owned,
-      Rc::downgrade(&self.inner),
-      &self.fixed_fd_on,
-      direct,
-    ))
+    Ok(self.adopt_file(owned, direct))
   }
 
   fn file_readv_at<'a, B: IoVecBufMut>(

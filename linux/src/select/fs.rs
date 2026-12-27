@@ -1,10 +1,15 @@
 //! File and filesystem driver over the two Linux backends.
 
 use std::{
+  fs::{Metadata, OpenOptions, canonicalize, symlink_metadata},
   future::Future,
   io::{Error as StdIoError, ErrorKind as StdErrorKind},
   mem::MaybeUninit,
-  os::fd::{AsRawFd, RawFd},
+  os::{
+    fd::{AsRawFd, OwnedFd, RawFd},
+    unix::fs::{FileTypeExt, MetadataExt, OpenOptionsExt},
+  },
+  path::Path,
 };
 
 #[cfg(feature = "poll")]
@@ -53,6 +58,31 @@ impl AsRawFd for LinuxFile {
 }
 
 impl LinuxDriver {
+  /// Claims an existing block device for offline provisioning. The caller
+  /// supplies the authorized device number, never a number inferred here.
+  pub fn open_block_exclusive(&self, path: &Path, expected_dev: u64) -> IoResult<LinuxFile> {
+    let check = |meta: Metadata| {
+      if !meta.file_type().is_block_device() || meta.rdev() != expected_dev {
+        return Err(IoError::new(ErrorKind::InvalidInput));
+      }
+      Ok(())
+    };
+    let path = canonicalize(path)?;
+    check(symlink_metadata(&path)?)?;
+    let file = OpenOptions::new()
+      .read(true)
+      .write(true)
+      .custom_flags(libc::O_DIRECT | libc::O_EXCL | libc::O_NOFOLLOW)
+      .open(path)?;
+    check(file.metadata()?)?;
+    self.file_from_owned_fd(file.into())
+  }
+
+  /// Adopts a file without reopening it. An error drops the owned descriptor.
+  pub fn file_from_owned_fd(&self, fd: OwnedFd) -> IoResult<LinuxFile> {
+    forward_map!(self, LinuxFile, |driver| driver.file_from_owned_fd(fd))
+  }
+
   /// Registers `buf_li` as the fixed buffers of this driver.
   ///
   /// # Safety

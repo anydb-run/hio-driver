@@ -406,6 +406,22 @@ where
   }
 }
 
+fn prepare_file(raw: RawFd) -> IoResult<bool> {
+  let append = fd_is_append(raw)?;
+  set_cloexec(raw)?;
+  Ok(append)
+}
+
+/// Adopts a file without reopening it. An error drops the owned descriptor.
+pub fn file_from_owned_fd<H: FsBlockHost>(host: &H, fd: OwnedFd) -> IoResult<BlockFile<H::Owner>> {
+  let append = prepare_file(fd.as_raw_fd())?;
+  Ok(BlockFile::from_owned_fd(
+    fd,
+    append,
+    Rc::downgrade(host.owner()),
+  ))
+}
+
 /// Adopts a pre-opened native file handle under `host`.
 ///
 /// # Safety
@@ -415,11 +431,10 @@ where
 /// closing an unrelated handle.
 pub unsafe fn file_from_raw<H: FsBlockHost>(host: &H, raw: RawFd) -> IoResult<BlockFile<H::Owner>> {
   check_raw_fd(raw)?;
-  let append = fd_is_append(raw)?;
-  // SAFETY: caller transferred exclusive ownership of the validated open
-  // descriptor.
+  let append = prepare_file(raw)?;
+  // SAFETY: the caller transfers the live descriptor only on success.
+  // All fallible checks ran while the caller still owned it.
   let owned = unsafe { OwnedFd::from_raw_fd(raw) };
-  set_cloexec(owned.as_raw_fd())?;
   Ok(BlockFile::from_owned_fd(
     owned,
     append,
