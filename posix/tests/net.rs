@@ -10,10 +10,13 @@ use std::{
   time::Duration,
 };
 
+#[cfg(target_os = "linux")]
+use hio_posix::net::{apply_sock_cfg, is_dual_stack_v6};
 use hio_posix::{
-  net::{SockAddrBuf, apply_sock_cfg, is_dual_stack_v6},
+  net::SockAddrBuf,
   net_ext::{set_linger, sock_linger},
 };
+#[cfg(target_os = "linux")]
 use hio_trait::{Domain, SockCfg, SockType};
 use libc::{sockaddr_in, sockaddr_in6, socklen_t};
 

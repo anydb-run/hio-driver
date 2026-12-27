@@ -4,10 +4,8 @@
 use core::{
   cell::Cell,
   error,
-  future::{Future, poll_fn},
+  future::Future,
   net::{Ipv4Addr, SocketAddr},
-  pin::pin,
-  task::{Context, Poll, Waker},
   time::Duration,
 };
 use std::{io, rc::Rc};
@@ -523,6 +521,11 @@ fn send_file_exact_rejects_driver_mismatch() -> TestResult {
 
 #[cfg(all(target_os = "linux", not(miri)))]
 mod linux_send_file {
+  use core::{
+    future::poll_fn,
+    pin::pin,
+    task::{Context, Poll, Waker},
+  };
   use std::{env, fs, path::PathBuf, process, time::Instant};
 
   use hio_linux::{LinuxBackend, LinuxDriver, LinuxPlatform, LinuxSock};

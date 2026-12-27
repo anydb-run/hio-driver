@@ -1,12 +1,9 @@
 //! Batched datagram message headers, ancillary metadata and shared batch loops.
 
-#[cfg(target_os = "linux")]
-use std::ptr::null_mut;
 use std::{
   io,
   mem::{MaybeUninit, size_of, zeroed},
   net::SocketAddr,
-  os::fd::RawFd,
   slice::from_raw_parts_mut,
 };
 #[cfg(not(target_os = "linux"))]
@@ -14,6 +11,8 @@ use std::{
   mem::offset_of,
   ops::{Deref, DerefMut},
 };
+#[cfg(target_os = "linux")]
+use std::{os::fd::RawFd, ptr::null_mut};
 
 use hio_trait::{
   IoError, IoResult, IoSliceMutRaw, IoSliceRaw, UdpPktMeta, batch_recv_cnt, batch_send_cnt,

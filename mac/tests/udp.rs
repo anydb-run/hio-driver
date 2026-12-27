@@ -1439,12 +1439,8 @@ fn udp_dual_stack_ecn() {
     "the v4 mark was lost on the dual-stack socket"
   );
   assert_eq!(
-    batch.meta_li[0].addr,
-    SocketAddr::new(
-      Ipv4Addr::LOCALHOST.to_ipv6_mapped().into(),
-      client_addr.port()
-    ),
-    "the v4 sender must arrive in its mapped form"
+    batch.meta_li[0].addr, client_addr,
+    "the v4 sender must use its canonical address"
   );
 
   // The traffic class set on the dual-stack socket reaches an IPv4 peer.

@@ -7,8 +7,6 @@ use std::{
 };
 
 pub use hio_posix::net_ext::{MsghdrX, empty_msg};
-#[cfg(not(target_os = "linux"))]
-use hio_posix::net_ext::{fill_send_msg_x, take_recv_meta};
 use hio_posix::{
   err::{retry_eintr_size, would_block},
   net_ext::{CTRL_BYTE_CNT, hdr, hdr_mut, hdr_ptr, set_datalen},
