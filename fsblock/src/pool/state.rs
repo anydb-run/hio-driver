@@ -242,30 +242,6 @@ impl FsPool {
     fut_li
   }
 
-  /// Seeds one live slot and idle path/iovec boxes for white-box reclaim tests.
-  #[doc(hidden)]
-  pub fn __seed_idle_reclaim(&self) -> SlotKey {
-    let mut state = self.state.borrow_mut();
-    state
-      .path_pool_li
-      .push(IdlePath(Box::new(OpenPath::empty())));
-    state.iov_pool_li.push(IdleIov(Box::new(IovSet::empty())));
-    state.slab.alloc(KIND_FS, 0)
-  }
-
-  /// Reports whether the idle path and iovec pools are empty.
-  #[doc(hidden)]
-  pub fn __idle_pools_empty(&self) -> (bool, bool) {
-    let state = self.state.borrow();
-    (state.path_pool_li.is_empty(), state.iov_pool_li.is_empty())
-  }
-
-  /// Releases a slot allocated directly via [`Self::__seed_idle_reclaim`].
-  #[doc(hidden)]
-  pub fn __free_slot(&self, key: SlotKey) -> bool {
-    self.state.borrow_mut().slab.free(key)
-  }
-
   /// Runs `f` on the disk worker while `owner` keeps its resources alive.
   ///
   /// The result travels through one heap slot per call: `f` writes it on the

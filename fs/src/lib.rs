@@ -56,8 +56,8 @@ pub use error::{FsError, Result};
 pub use file::File;
 pub use fixed_buf::{FixedBuf, FixedBufPool, MAX_FIXED_BUF_SLOT};
 pub use op::{
-  __READ_CHUNK, __VEC_MAX, __cap_after_check, PathArg, create_dir, create_dir_all, list_file_li,
-  metadata, read, read_dir, remove_dir, remove_file, rename, sync_dir, write, write_owned,
+  PathArg, create_dir, create_dir_all, list_file_li, metadata, read, read_dir, remove_dir,
+  remove_file, rename, sync_dir, write, write_owned,
 };
 pub use opt::OpenOpt;
 pub use sched::{

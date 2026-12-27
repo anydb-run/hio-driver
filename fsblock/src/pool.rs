@@ -21,6 +21,8 @@
 //! touch. The leak is the contract that keeps detaching safe; it is bounded to
 //! that abnormal teardown path and never happens on a normal join.
 
+#[cfg(feature = "test-support")]
+use core::ptr;
 use core::{
   cell::UnsafeCell,
   ffi::CStr,
@@ -43,7 +45,7 @@ use std::{
   },
   panic::{AssertUnwindSafe, catch_unwind},
   path::Path,
-  ptr::{self, NonNull},
+  ptr::NonNull,
   rc::Rc,
   sync::Arc,
   thread::{self, JoinHandle},
@@ -660,6 +662,7 @@ impl<T> Drop for SlotOwner<T> {
 }
 
 /// Caps synthetic segment lengths with [`IovSet::cap_total`] for white-box tests.
+#[cfg(feature = "test-support")]
 #[doc(hidden)]
 pub fn __cap_iov_lens(lens: &[usize], cap: usize) -> Vec<usize> {
   let mut set = IovSet::empty();

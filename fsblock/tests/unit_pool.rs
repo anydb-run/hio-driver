@@ -5,39 +5,53 @@
 use core::{
   pin::pin,
   sync::atomic::{AtomicBool, Ordering},
-  task::{Context, Waker},
+  task::{Context, Poll, Waker},
 };
 use std::{
-  cell::Cell,
+  cell::{Cell, OnceCell},
+  fs,
+  future::Future,
   rc::Rc,
-  sync::{Arc, Mutex, PoisonError},
+  sync::Arc,
   thread,
   time::{Duration, Instant},
 };
 
-use hio_fsblock::{__cap_iov_lens, FsPool, detached_worker_cnt};
-use hio_trait::{IoResult, RemoteWake};
+use hio_fsblock::{
+  FsBlockHost, FsPool, detached_worker_cnt,
+  op::{file_open, file_readv_at},
+};
+use hio_test_support::tmp_path;
+use hio_trait::{AuxDrain, IoResult, OpenOpt, PathView, RemoteWake};
 
 /// Serializes the tests that observe the process-wide detach counter.
 ///
 /// [`detached_worker_cnt`] counts workers across the whole process, so any test
 /// that measures a delta must not run beside another test that detaches a
-/// worker. Every test touching that counter takes this lock, which keeps a
-/// future test from masking the increment this one expects.
-#[expect(
-  clippy::disallowed_types,
-  reason = "a test-only lock serializes the process-wide detach counter, never library code"
-)]
-static DETACH_LOCK: Mutex<()> = Mutex::new(());
+/// worker. The guard takes this flag on construction and releases it on drop,
+/// which keeps a future test from masking the increment this one expects.
+static DETACH_BUSY: AtomicBool = AtomicBool::new(false);
 
-#[test]
-fn iov_cap_shortens_the_segment_crossing_the_limit() {
-  let lens: Vec<usize> = (0..10).map(|idx| 1000 + idx).collect();
-  // The cap lands inside the second segment: it ends at exactly the limit and
-  // the table drops every later entry.
-  assert_eq!(__cap_iov_lens(&lens, 1500), vec![1000, 500]);
-  // A table already below the cap keeps every segment untouched.
-  assert_eq!(__cap_iov_lens(&lens[..2], 1 << 20), vec![1000, 1001]);
+/// Exclusive hold on the detach counter measurement.
+struct DetachGuard;
+
+impl DetachGuard {
+  /// Takes the flag, sleeping until the previous holder released it.
+  fn acquire() -> Self {
+    while DETACH_BUSY
+      .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
+      .is_err()
+    {
+      thread::sleep(Duration::from_millis(1));
+    }
+    Self
+  }
+}
+
+impl Drop for DetachGuard {
+  fn drop(&mut self) {
+    DETACH_BUSY.store(false, Ordering::Release);
+  }
 }
 
 /// Wake handle of a pool that no loop drives.
@@ -47,6 +61,49 @@ struct NopWake;
 impl RemoteWake for NopWake {
   fn wake(&self) -> IoResult<()> {
     Ok(())
+  }
+}
+
+/// Loop state the generic file operations reach through [`FsBlockHost`].
+struct TestHost {
+  /// Owner shared with the adopted file handles.
+  owner: Rc<()>,
+  /// Disk pool started on the first operation.
+  pool: OnceCell<Rc<FsPool>>,
+}
+
+impl FsBlockHost for TestHost {
+  type Owner = ();
+
+  fn owner(&self) -> &Rc<Self::Owner> {
+    &self.owner
+  }
+
+  fn fs_pool_started(&self) -> bool {
+    self.pool.get().is_some()
+  }
+
+  fn fs_pool(&self) -> IoResult<&Rc<FsPool>> {
+    if self.pool.get().is_none() {
+      let pool = FsPool::start(NopWake, "hio-fsblock-reclaim-test")?;
+      let _ = self.pool.set(pool);
+    }
+    Ok(self.pool.get().expect("the pool was just stored"))
+  }
+}
+
+/// Drives one future to completion, draining the pool on every pending poll.
+fn block_on<F: Future>(future: F, pool: &Rc<FsPool>) -> F::Output {
+  let mut future = pin!(future);
+  let mut cx = Context::from_waker(Waker::noop());
+  loop {
+    match future.as_mut().poll(&mut cx) {
+      Poll::Ready(out) => return out,
+      Poll::Pending => {
+        let _ = pool.drain();
+        thread::yield_now();
+      }
+    }
   }
 }
 
@@ -71,9 +128,9 @@ fn wait_flag(flag: &AtomicBool) {
 
 #[test]
 fn detach_leaks_the_payload_a_running_job_still_uses() {
-  // Hold the serialization lock for the whole measurement so no concurrent test
+  // Hold the serialization flag for the whole measurement so no concurrent test
   // can move the process-wide detach counter.
-  let _guard = DETACH_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
+  let _guard = DetachGuard::acquire();
   let pool = FsPool::start(NopWake, "hio-fsblock-detach-test").expect("start pool");
   let started = Arc::new(AtomicBool::new(false));
   let release = Arc::new(AtomicBool::new(false));
@@ -117,27 +174,90 @@ fn detach_leaks_the_payload_a_running_job_still_uses() {
 
 #[test]
 fn idle_open_buffers_are_released_while_a_job_is_live() {
-  let pool = FsPool::start(NopWake, "hio-fsblock-reclaim-test").expect("start pool");
-  // A live slot and two recycled boxes: the boxes are not addressed by slot
-  // index, so an idle pass must release them even though a job is in flight.
-  let key = pool.__seed_idle_reclaim();
+  let host = TestHost {
+    owner: Rc::new(()),
+    pool: OnceCell::new(),
+  };
+  let pool = Rc::clone(host.fs_pool().expect("the disk pool starts"));
+  let path = tmp_path("reclaim");
+  fs::write(&path, b"0123456789abcdef").expect("the temporary file is writable");
+  // One open and one scatter read hand an idle path buffer and an idle segment
+  // table back to the pool through the completion drain.
+  let opt = OpenOpt::new().with_read(true);
+  let handle = block_on(file_open(&host, PathView::from(path.as_path()), opt), &pool)
+    .expect("the temporary file is openable");
+  let buf_li = vec![vec![0u8; 4], vec![0u8; 12]];
+  let (res, buf_li) = block_on(file_readv_at(&host, &handle, buf_li, 0), &pool);
+  assert_eq!(res.expect("the scatter read succeeds"), 16);
+  let read: Vec<u8> = buf_li.into_iter().flatten().collect();
+  assert_eq!(read.as_slice(), b"0123456789abcdef".as_slice());
+  drop(handle);
+  let _ = fs::remove_file(&path);
+
+  // One live job holds the only slab page, so the slab itself cannot be
+  // reclaimed while the recycled buffers already can.
+  let started = Arc::new(AtomicBool::new(false));
+  let release = Arc::new(AtomicBool::new(false));
+  let worker_started = Arc::clone(&started);
+  let worker_release = Arc::clone(&release);
+  let job = pool.run_blocking(move || {
+    worker_started.store(true, Ordering::Release);
+    while !worker_release.load(Ordering::Acquire) {
+      thread::sleep(Duration::from_millis(1));
+    }
+    Ok(7u32)
+  });
+  let mut job = pin!(job);
+  let mut cx = Context::from_waker(Waker::noop());
+  assert!(
+    job.as_mut().poll(&mut cx).is_pending(),
+    "the job stays in flight while its release flag is clear"
+  );
+  wait_flag(&started);
+  assert_eq!(
+    pool.live_slot_cnt(),
+    1,
+    "the in-flight job owns the only live slot"
+  );
+
+  // The idle path and segment buffers are reclaimable while the job runs, and
+  // one idle pass releases them even though the slot is still live.
   assert!(
     pool.has_dirty_reclaim(),
-    "recycled buffers are reclaimable state"
+    "recycled path and iovec buffers are reclaimable state"
   );
   pool.reclaim_idle(0);
-  let (path_empty, iov_empty) = pool.__idle_pools_empty();
   assert!(
-    path_empty,
-    "an idle path box must not wait for the last job"
+    !pool.has_dirty_reclaim(),
+    "an idle pass released the buffers without waiting for the job"
   );
+
+  release.store(true, Ordering::Release);
+  let outcome = loop {
+    match job.as_mut().poll(&mut cx) {
+      Poll::Ready(out) => break out,
+      Poll::Pending => {
+        let _ = pool.drain();
+        thread::yield_now();
+      }
+    }
+  };
+  assert_eq!(
+    outcome.expect("the blocking job completes"),
+    7u32,
+    "the job reports its own result"
+  );
+  assert_eq!(
+    pool.live_slot_cnt(),
+    0,
+    "the finished job released its slot"
+  );
+
+  // The drained slab keeps its now-empty page until an idle pass releases it.
   assert!(
-    iov_empty,
-    "an idle iovec table must not wait for the last job"
+    pool.has_dirty_reclaim(),
+    "the empty slab page is reclaimable state"
   );
-  assert!(pool.__free_slot(key));
-  // The live slot alone was active work, so the drained pool now reports
-  // clean and the one idle page goes back to the allocator.
   pool.reclaim_idle(u64::MAX / 2);
   assert!(
     !pool.has_dirty_reclaim(),

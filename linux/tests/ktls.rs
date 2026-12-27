@@ -471,44 +471,47 @@ macro_rules! assert_secret_wipe {
 #[test]
 fn ktls_abi_and_secret_guard() {
   // The socket-option names come straight from `libc`; the remaining codes are
-  // mirrored here because `libc` does not export them.
-  assert_eq!(SOL_TLS, libc::SOL_TLS);
-  assert_eq!(TCP_ULP, libc::TCP_ULP);
-  assert_eq!(TLS_TX, 1);
-  assert_eq!(TLS_RX, 2);
-  assert_eq!(TLS_1_2_VERSION, 0x0303);
-  assert_eq!(TLS_1_3_VERSION, 0x0304);
-  assert_eq!(TLS_CIPHER_AES_GCM_128, 51);
-  assert_eq!(TLS_CIPHER_AES_GCM_256, 52);
-  assert_eq!(TLS_CIPHER_CHACHA20_POLY1305, 54);
+  // mirrored here because `libc` does not export them. Every check folds at
+  // compile time, so a layout drift breaks the build instead of one test run.
+  const _: () = {
+    assert!(SOL_TLS == libc::SOL_TLS);
+    assert!(TCP_ULP == libc::TCP_ULP);
+    assert!(TLS_TX == 1);
+    assert!(TLS_RX == 2);
+    assert!(TLS_1_2_VERSION == 0x0303);
+    assert!(TLS_1_3_VERSION == 0x0304);
+    assert!(TLS_CIPHER_AES_GCM_128 == 51);
+    assert!(TLS_CIPHER_AES_GCM_256 == 52);
+    assert!(TLS_CIPHER_CHACHA20_POLY1305 == 54);
 
-  assert_eq!(size_of::<TlsCryptoInfo>(), 4);
-  assert_eq!(align_of::<TlsCryptoInfo>(), 2);
-  assert_eq!(offset_of!(TlsCryptoInfo, cipher_type), 2);
+    assert!(size_of::<TlsCryptoInfo>() == 4);
+    assert!(align_of::<TlsCryptoInfo>() == 2);
+    assert!(offset_of!(TlsCryptoInfo, cipher_type) == 2);
 
-  assert_eq!(size_of::<Tls12CryptoInfoAesGcm128>(), 40);
-  assert_eq!(align_of::<Tls12CryptoInfoAesGcm128>(), 2);
-  assert_eq!(offset_of!(Tls12CryptoInfoAesGcm128, info), 0);
-  assert_eq!(offset_of!(Tls12CryptoInfoAesGcm128, iv), 4);
-  assert_eq!(offset_of!(Tls12CryptoInfoAesGcm128, key), 12);
-  assert_eq!(offset_of!(Tls12CryptoInfoAesGcm128, salt), 28);
-  assert_eq!(offset_of!(Tls12CryptoInfoAesGcm128, rec_seq), 32);
+    assert!(size_of::<Tls12CryptoInfoAesGcm128>() == 40);
+    assert!(align_of::<Tls12CryptoInfoAesGcm128>() == 2);
+    assert!(offset_of!(Tls12CryptoInfoAesGcm128, info) == 0);
+    assert!(offset_of!(Tls12CryptoInfoAesGcm128, iv) == 4);
+    assert!(offset_of!(Tls12CryptoInfoAesGcm128, key) == 12);
+    assert!(offset_of!(Tls12CryptoInfoAesGcm128, salt) == 28);
+    assert!(offset_of!(Tls12CryptoInfoAesGcm128, rec_seq) == 32);
 
-  assert_eq!(size_of::<Tls12CryptoInfoAesGcm256>(), 56);
-  assert_eq!(align_of::<Tls12CryptoInfoAesGcm256>(), 2);
-  assert_eq!(offset_of!(Tls12CryptoInfoAesGcm256, info), 0);
-  assert_eq!(offset_of!(Tls12CryptoInfoAesGcm256, iv), 4);
-  assert_eq!(offset_of!(Tls12CryptoInfoAesGcm256, key), 12);
-  assert_eq!(offset_of!(Tls12CryptoInfoAesGcm256, salt), 44);
-  assert_eq!(offset_of!(Tls12CryptoInfoAesGcm256, rec_seq), 48);
+    assert!(size_of::<Tls12CryptoInfoAesGcm256>() == 56);
+    assert!(align_of::<Tls12CryptoInfoAesGcm256>() == 2);
+    assert!(offset_of!(Tls12CryptoInfoAesGcm256, info) == 0);
+    assert!(offset_of!(Tls12CryptoInfoAesGcm256, iv) == 4);
+    assert!(offset_of!(Tls12CryptoInfoAesGcm256, key) == 12);
+    assert!(offset_of!(Tls12CryptoInfoAesGcm256, salt) == 44);
+    assert!(offset_of!(Tls12CryptoInfoAesGcm256, rec_seq) == 48);
 
-  assert_eq!(size_of::<Tls12CryptoInfoChacha20Poly1305>(), 56);
-  assert_eq!(align_of::<Tls12CryptoInfoChacha20Poly1305>(), 2);
-  assert_eq!(offset_of!(Tls12CryptoInfoChacha20Poly1305, info), 0);
-  assert_eq!(offset_of!(Tls12CryptoInfoChacha20Poly1305, iv), 4);
-  assert_eq!(offset_of!(Tls12CryptoInfoChacha20Poly1305, key), 16);
-  assert_eq!(offset_of!(Tls12CryptoInfoChacha20Poly1305, salt), 48);
-  assert_eq!(offset_of!(Tls12CryptoInfoChacha20Poly1305, rec_seq), 48);
+    assert!(size_of::<Tls12CryptoInfoChacha20Poly1305>() == 56);
+    assert!(align_of::<Tls12CryptoInfoChacha20Poly1305>() == 2);
+    assert!(offset_of!(Tls12CryptoInfoChacha20Poly1305, info) == 0);
+    assert!(offset_of!(Tls12CryptoInfoChacha20Poly1305, iv) == 4);
+    assert!(offset_of!(Tls12CryptoInfoChacha20Poly1305, key) == 16);
+    assert!(offset_of!(Tls12CryptoInfoChacha20Poly1305, salt) == 48);
+    assert!(offset_of!(Tls12CryptoInfoChacha20Poly1305, rec_seq) == 48);
+  };
 
   // Every secret byte is distinct from the header bytes, so a leak is visible.
   const IV_BYTE: u8 = 0x11;

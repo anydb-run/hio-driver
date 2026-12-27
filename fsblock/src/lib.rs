@@ -24,5 +24,7 @@ mod pool;
 pub use file::BlockFile;
 #[cfg(unix)]
 pub use op::{FsBlockHost, run_fd_blocking};
+#[cfg(all(unix, feature = "test-support"))]
+pub use pool::__cap_iov_lens;
 #[cfg(unix)]
-pub use pool::{__cap_iov_lens, FsFuture, FsOp, FsOutcome, FsPool, detached_worker_cnt};
+pub use pool::{FsFuture, FsOp, FsOutcome, FsPool, detached_worker_cnt};
