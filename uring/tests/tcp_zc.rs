@@ -6,23 +6,26 @@
 
 #[path = "support/drive.rs"]
 mod drive;
-pub mod support;
 
 use std::{
   cell::Cell,
   fs::read_to_string,
   future::Future,
-  io::{Error as IoError, Write as _, stderr},
+  io::Error as IoError,
   rc::Rc,
   task::{Context, Poll, Waker},
   time::{Duration, Instant},
 };
 
 use drive::block_on;
-use hio_trait::{Domain, IoBuf, IoDriver, NetDriver, Shutdown, SockCfg, SockType, TcpDriver};
+use hio_trait::{
+  Domain, DriverCfg, IoBuf, IoDriver, NetDriver, Shutdown, SockCfg, SockType, TcpDriver,
+};
 use hio_uring::{UringDriver, UringSock, op_code};
-use libc::{EINVAL, ENOMEM, RLIMIT_MEMLOCK, getrlimit, rlimit, setrlimit};
-use support::new_driver;
+use libc::{
+  EINVAL, ENOMEM, RLIMIT_MEMLOCK, SYS_capget, SYS_capset, c_int, getrlimit, rlimit, setrlimit,
+  syscall,
+};
 
 /// Wall-clock bound of one asynchronous operation.
 const OP_TIMEOUT: Duration = Duration::from_secs(5);
@@ -155,8 +158,28 @@ unsafe impl IoBuf for DropTrackBuf {
   }
 }
 
+const LINUX_CAPABILITY_VERSION_3: u32 = 0x2008_0522;
+
+#[repr(C)]
+struct CapHeader {
+  version: u32,
+  pid: c_int,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct CapData {
+  effective: u32,
+  permitted: u32,
+  inheritable: u32,
+}
+
 fn has_cap_ipc_lock() -> bool {
-  let Ok(status) = read_to_string("/proc/self/status") else {
+  // `SYS_capset(pid = 0)` updates the calling thread's capability mask, while
+  // `/proc/self/status` reports the process thread-group leader.
+  let Ok(status) =
+    read_to_string("/proc/thread-self/status").or_else(|_| read_to_string("/proc/self/status"))
+  else {
     return false;
   };
   for line in status.lines() {
@@ -167,6 +190,35 @@ fn has_cap_ipc_lock() -> bool {
     }
   }
   false
+}
+
+/// Drops `CAP_IPC_LOCK` from the calling thread's capability sets so
+/// `RLIMIT_MEMLOCK` enforcement can be verified even when running as `root`.
+fn drop_cap_ipc_lock() {
+  let mut hdr = CapHeader {
+    version: LINUX_CAPABILITY_VERSION_3,
+    pid: 0,
+  };
+  let mut data = [CapData::default(); 2];
+  // SAFETY: `hdr` and `data` are valid aligned Linux v3 capability buffers for `pid = 0`.
+  let rc = unsafe { syscall(SYS_capget, &raw mut hdr, data.as_mut_ptr()) };
+  assert_eq!(rc, 0, "capget failed: {}", IoError::last_os_error());
+  let mask = !(1_u32 << CAP_IPC_LOCK_BIT);
+  data[0].effective &= mask;
+  data[0].permitted &= mask;
+  data[0].inheritable &= mask;
+  // SAFETY: `hdr` and `data` hold the modified capability sets from `capget`.
+  let rc = unsafe { syscall(SYS_capset, &raw mut hdr, data.as_ptr()) };
+  assert_eq!(
+    rc,
+    0,
+    "capset failed while dropping CAP_IPC_LOCK: {}",
+    IoError::last_os_error()
+  );
+  assert!(
+    !has_cap_ipc_lock(),
+    "CAP_IPC_LOCK remained in CapEff after capset"
+  );
 }
 
 fn make_pattern(len: usize, seed: usize) -> Vec<u8> {
@@ -519,23 +571,18 @@ fn verify_probe_non_enomem_err_resets_and_recovers(
 /// process-global `RLIMIT_MEMLOCK` changes cannot race concurrent tests.
 #[test]
 fn tcp_send_zc_falls_back_on_memlock_enomem_backs_off_and_recovers() {
-  let Some(driver) = new_driver() else {
-    return;
-  };
-  if !driver.supports_op(op_code::OP_SEND_ZC) {
-    let _ = writeln!(
-      stderr(),
-      "skipping tcp_zc: kernel does not support IORING_OP_SEND_ZC"
-    );
-    return;
-  }
+  // Drop CAP_IPC_LOCK before `io_uring_setup` (since the kernel caches ring
+  // memory-accounting capability at ring creation) so Phase 2 enforces
+  // `RLIMIT_MEMLOCK = 0` while Phase 1 proves normal `RLIMIT_MEMLOCK` works.
   if has_cap_ipc_lock() {
-    let _ = writeln!(
-      stderr(),
-      "skipping tcp_zc: process holds CAP_IPC_LOCK so RLIMIT_MEMLOCK is not enforced"
-    );
-    return;
+    drop_cap_ipc_lock();
   }
+
+  let (driver, _wake) = UringDriver::new(&DriverCfg::new()).expect("io_uring driver");
+  assert!(
+    driver.supports_op(op_code::OP_SEND_ZC),
+    "kernel must support IORING_OP_SEND_ZC"
+  );
 
   let (listener, client, server) = open_connected_pair(&driver);
 
@@ -543,31 +590,37 @@ fn tcp_send_zc_falls_back_on_memlock_enomem_backs_off_and_recovers() {
   let pat0 = make_pattern(LEN, 0);
   let drops = Rc::new(Cell::new(0usize));
 
-  // 1. Healthy baseline proves OP_SEND_ZC stays enabled with zero cooldown skips.
-  send_tracked_all(&driver, &client, &server, &pat0, &drops);
+  // 1. Healthy baseline proves OP_SEND_ZC stays enabled with zero cooldown skips
+  // across repeated >16 KiB zero-copy transfers regardless of CAP_IPC_LOCK.
+  for round in 0..8usize {
+    let pat = make_pattern(LEN, round);
+    let calls = send_tracked_all(&driver, &client, &server, &pat, &drops);
+    assert!(calls >= 1, "baseline transfer must exercise SEND_ZC path");
+    assert_eq!(drops.get(), round + 1);
+  }
   assert!(driver.send_zc_enabled());
   assert_eq!(driver.send_zc_enomem_cnt(), 0);
   assert_eq!(driver.send_zc_cooldown_skip_cnt(), 0);
   assert_eq!(driver.send_zc_cooldown_rem(), 0);
-  assert_eq!(drops.get(), 1);
+  assert!(
+    driver.send_zc_submit_cnt() >= 8,
+    "healthy baseline must submit >= 8 OP_SEND_ZC SQEs"
+  );
+  assert!(
+    driver.send_zc_complete_cnt() >= 8,
+    "healthy baseline must reap >= 8 OP_SEND_ZC CQEs"
+  );
 
   // 2. Cap RLIMIT_MEMLOCK to 0 so OP_SEND_ZC consistently fails with -ENOMEM.
   let guard = MemlockGuard::cap_bytes(0);
   if let MemlockMode::Failed(code) = guard.mode {
-    block_on(&driver, driver.sock_close(client)).expect("close client");
-    block_on(&driver, driver.sock_close(server)).expect("close server");
-    block_on(&driver, driver.sock_close(listener)).expect("close listener");
-    let _ = writeln!(
-      stderr(),
-      "skipping tcp_zc: unable to lower RLIMIT_MEMLOCK (errno={code})"
-    );
-    return;
+    panic!("unable to lower RLIMIT_MEMLOCK (errno={code})");
   }
 
   let enomem_base = driver.send_zc_enomem_cnt();
   let skip_base = driver.send_zc_cooldown_skip_cnt();
   let first_calls = send_tracked_all(&driver, &client, &server, &pat0, &drops);
-  assert_eq!(drops.get(), 2);
+  assert_eq!(drops.get(), 9);
   let first_enomem = driver.send_zc_enomem_cnt() - enomem_base;
   assert!(
     first_enomem >= 1,
@@ -583,7 +636,7 @@ fn tcp_send_zc_falls_back_on_memlock_enomem_backs_off_and_recovers() {
     let pat = make_pattern(LEN, iter & 0xff);
     total_eligible += send_tracked_all(&driver, &client, &server, &pat, &drops);
   }
-  assert_eq!(drops.get(), 1001);
+  assert_eq!(drops.get(), 1008);
 
   let enomem_delta = driver.send_zc_enomem_cnt() - enomem_base;
   let skip_delta = driver.send_zc_cooldown_skip_cnt() - skip_base;
@@ -608,16 +661,10 @@ fn tcp_send_zc_falls_back_on_memlock_enomem_backs_off_and_recovers() {
   // 3. Restore RLIMIT_MEMLOCK and verify cooldown probes recover OP_SEND_ZC.
   let can_recover = guard.can_restore_above(LEN as u64);
   drop(guard);
-  if !can_recover {
-    block_on(&driver, driver.sock_close(client)).expect("close client");
-    block_on(&driver, driver.sock_close(server)).expect("close server");
-    block_on(&driver, driver.sock_close(listener)).expect("close listener");
-    let _ = writeln!(
-      stderr(),
-      "skipping tcp_zc recovery phase: initial RLIMIT_MEMLOCK below 64 KiB"
-    );
-    return;
-  }
+  assert!(
+    can_recover,
+    "initial RLIMIT_MEMLOCK must be >= 64 KiB to verify recovery"
+  );
 
   let probe_budget = driver.send_zc_cooldown_rem() as usize + 2;
   let enomem_before_rec = driver.send_zc_enomem_cnt();
@@ -667,6 +714,14 @@ fn tcp_send_zc_falls_back_on_memlock_enomem_backs_off_and_recovers() {
   // 4. Probe dropped in-flight and non-ENOMEM probe error must never wedge probing.
   verify_probe_drop_resets_and_recovers(&driver, &client, &server, &pat0, &drops);
   verify_probe_non_enomem_err_resets_and_recovers(&driver, &client, &server, &pat0, &drops);
+  assert!(
+    driver.send_zc_submit_cnt() > 8,
+    "recovery phases must submit additional OP_SEND_ZC SQEs"
+  );
+  assert!(
+    driver.send_zc_complete_cnt() > 8,
+    "recovery phases must reap additional OP_SEND_ZC CQEs"
+  );
 
   block_on(&driver, driver.sock_close(client)).expect("close client");
   block_on(&driver, driver.sock_close(server)).expect("close server");

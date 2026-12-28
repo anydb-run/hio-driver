@@ -11,6 +11,7 @@ pub mod support;
 
 use std::{
   cell::Cell,
+  fs::read_to_string,
   future::Future,
   io,
   net::SocketAddr,
@@ -22,11 +23,56 @@ use std::{
   time::Instant,
 };
 
-use hio_linux::{LinuxDriver, LinuxSock};
+use hio_linux::{LinuxBackend, LinuxDriver, LinuxSock};
 use hio_trait::{
   Domain, DriverCfg, IoBuf, IoDriver, IoError, NetDriver, Shutdown, SockCfg, SockType, TcpDriver,
 };
-use support::{OP_TIMEOUT, WAIT_SLICE, block_on, try_uring, uring};
+use hio_uring::op_code;
+use libc::{RLIM_INFINITY, RLIMIT_MEMLOCK, getrlimit, rlimit};
+use support::{OP_TIMEOUT, WAIT_SLICE, block_on, uring};
+
+/// Capability bit for `CAP_IPC_LOCK` in `/proc/self/status` `CapEff`.
+const CAP_IPC_LOCK_BIT: u32 = 14;
+
+/// Creates an `io_uring`-backed driver without silent fallback or skip.
+fn require_uring(cfg: DriverCfg) -> Rc<LinuxDriver> {
+  LinuxDriver::with_backend(&cfg, LinuxBackend::IoUring)
+    .expect("io_uring driver creation failed")
+    .0
+}
+
+/// Returns whether `CAP_IPC_LOCK` is active in the current thread's `CapEff`.
+fn has_cap_ipc_lock() -> bool {
+  let Ok(status) =
+    read_to_string("/proc/thread-self/status").or_else(|_| read_to_string("/proc/self/status"))
+  else {
+    return false;
+  };
+  for line in status.lines() {
+    if let Some(hex) = line.strip_prefix("CapEff:")
+      && let Ok(mask) = u64::from_str_radix(hex.trim(), 16)
+    {
+      return (mask & (1_u64 << CAP_IPC_LOCK_BIT)) != 0;
+    }
+  }
+  false
+}
+
+/// Returns whether the calling thread can pin `bytes` without hitting `RLIMIT_MEMLOCK`.
+fn memlock_allows(bytes: usize) -> bool {
+  if has_cap_ipc_lock() {
+    return true;
+  }
+  let mut lim = rlimit {
+    rlim_cur: 0,
+    rlim_max: 0,
+  };
+  // SAFETY: `lim` is aligned writable storage for `libc::rlimit`.
+  if unsafe { getrlimit(RLIMIT_MEMLOCK, &raw mut lim) } != 0 {
+    return false;
+  }
+  lim.rlim_cur == RLIM_INFINITY || lim.rlim_cur >= bytes as u64
+}
 
 /// Waits until every slot and every armed multishot receive entry is released
 /// after canceled, orphaned or closed operations.
@@ -113,10 +159,28 @@ fn connected_pair(driver: &LinuxDriver, cfg: SockCfg) -> (LinuxSock, LinuxSock) 
 
 #[test]
 fn pbuf_ring_enobufs_self_heal_and_reclaim() {
-  let Some(driver) = try_uring(DriverCfg::new()) else {
-    return;
-  };
+  let driver = require_uring(DriverCfg::new());
+  assert!(
+    uring(&driver).supports_op(op_code::OP_ACCEPT),
+    "io_uring must support IORING_OP_ACCEPT"
+  );
+  assert!(
+    uring(&driver).supports_op(op_code::OP_RECV),
+    "io_uring must support IORING_OP_RECV"
+  );
   let (client, server) = connected_pair(&driver, SockCfg::new());
+  assert!(
+    !uring(&driver).accept_multi_off(),
+    "multishot accept must stay enabled on Linux io_uring"
+  );
+  assert!(
+    uring(&driver).accept_multi_submit_cnt() > 0,
+    "multishot accept must submit at least one SQE"
+  );
+  assert!(
+    uring(&driver).accept_multi_complete_cnt() > 0,
+    "multishot accept must reap at least one CQE"
+  );
   let pool = driver.buf_pool_new(4, 4096).expect("pool creation failed");
 
   // The first four receives hold one block each and empty the steady-state
@@ -164,6 +228,20 @@ fn pbuf_ring_enobufs_self_heal_and_reclaim() {
     );
   }
   assert_eq!(got, expected, "managed receives lost or reordered bytes");
+  assert!(
+    uring(&driver).recv_multi_submit_cnt() > 0,
+    "multishot receive must submit at least one SQE"
+  );
+  assert!(
+    uring(&driver).recv_multi_complete_cnt() > 0,
+    "multishot receive must reap at least one CQE"
+  );
+  if uring(&driver).fixed_fd_active() {
+    assert!(
+      uring(&driver).fixed_fd_op_cnt() > 0,
+      "registered fixed-fd table must drive IOSQE_FIXED_FILE submissions"
+    );
+  }
 
   drop(held);
   driver.reclaim_idle();
@@ -181,9 +259,11 @@ fn pbuf_ring_enobufs_self_heal_and_reclaim() {
 
 #[test]
 fn pbuf_ring_cancel_recv_recycles_bid_no_leak() {
-  let Some(driver) = try_uring(DriverCfg::new()) else {
-    return;
-  };
+  let driver = require_uring(DriverCfg::new());
+  assert!(
+    uring(&driver).supports_op(op_code::OP_RECV),
+    "io_uring must support IORING_OP_RECV"
+  );
   let (client, server) = connected_pair(&driver, SockCfg::new());
   let pool = driver.buf_pool_new(4, 4096).expect("pool creation failed");
   let waker = Waker::noop();
@@ -244,9 +324,19 @@ fn pbuf_ring_cancel_recv_recycles_bid_no_leak() {
     0,
     "steady-state ring ran out of blocks during drop recycling"
   );
-  // A multishot entry outlives its callers and stays armed between iterations;
-  // a kernel without the form leaves the receive on the single-shot path.
-  let multi = uring(&driver).recv_multi_armed_cnt() > 0;
+  // A multishot entry outlives its callers and stays armed between iterations.
+  assert!(
+    uring(&driver).recv_multi_armed_cnt() > 0,
+    "multishot receive must stay armed without falling back to single-shot"
+  );
+  assert!(
+    uring(&driver).recv_multi_submit_cnt() > 0,
+    "multishot receive must submit at least one SQE"
+  );
+  assert!(
+    uring(&driver).recv_multi_complete_cnt() >= DROP_CNT as u64,
+    "multishot receive must complete every dropped receive burst"
+  );
 
   // (b) The future disappears while the receive is still in flight, so the
   // orphaned request and whatever block the kernel selects must return cleanly.
@@ -255,76 +345,49 @@ fn pbuf_ring_cancel_recv_recycles_bid_no_leak() {
     assert!(fut.as_mut().poll(&mut cx).is_pending());
     driver.flush_submit().expect("flush failed");
   }
-  if multi {
-    // The armed entry selects one block per delivery, and the dropped caller never
-    // harvests either, so the next receives return them in order.
-    send_while_unpolled(&driver, &client, b"late", &mut cx);
-    send_while_unpolled(&driver, &client, b"next", &mut cx);
-    let mut got = Vec::new();
-    for _ in 0..2 {
-      let buf = block_on(&driver, driver.tcp_recv_managed(&server, &pool))
-        .expect("queued multishot block was lost");
-      got.extend_from_slice(&buf);
-    }
-    assert_eq!(&got[..], &b"latenext"[..], "queued blocks lost bytes");
-    assert_eq!(pool.live_buf_cnt(), 0, "queued blocks kept their rental");
-  } else {
-    let (res, _) = block_on(&driver, driver.tcp_send(&client, b"late".to_vec()));
-    res.expect("late send failed");
-    pump_until_idle(&driver);
-    assert_eq!(
-      driver.live_slot_cnt(),
-      0,
-      "canceled managed receive kept its slot"
-    );
-
-    // A fresh managed receive still works and the recycled identifier is intact.
-    let (res, _) = block_on(&driver, driver.tcp_send(&client, b"next".to_vec()));
-    res.expect("next send failed");
-    let buf =
-      block_on(&driver, driver.tcp_recv_managed(&server, &pool)).expect("managed receive failed");
-    let text: &[u8] = &buf;
-    assert!(!text.is_empty(), "managed receive returned no byte");
-    assert!(
-      b"latenext".windows(text.len()).any(|window| window == text),
-      "managed receive returned bytes that were never sent"
-    );
-    drop(buf);
-    assert_eq!(pool.live_buf_cnt(), 0, "managed buffer leaked its rental");
+  // The armed entry selects one block per delivery, and the dropped caller never
+  // harvests either, so the next receives return them in order.
+  send_while_unpolled(&driver, &client, b"late", &mut cx);
+  send_while_unpolled(&driver, &client, b"next", &mut cx);
+  let mut got = Vec::new();
+  for _ in 0..2 {
+    let buf = block_on(&driver, driver.tcp_recv_managed(&server, &pool))
+      .expect("queued multishot block was lost");
+    got.extend_from_slice(&buf);
   }
+  assert_eq!(&got[..], &b"latenext"[..], "queued blocks lost bytes");
+  assert_eq!(pool.live_buf_cnt(), 0, "queued blocks kept their rental");
 
   // (c) A block can land in a multishot entry no caller polls. Closing the
   // connection must return it and retire the armed entry instead of leaking
   // either.
-  if multi {
-    send_while_unpolled(&driver, &client, b"tail", &mut cx);
-    assert!(
-      pool.live_buf_cnt() > 0,
-      "the unpolled receive never queued its block"
-    );
-  }
+  send_while_unpolled(&driver, &client, b"tail", &mut cx);
+  assert!(
+    pool.live_buf_cnt() > 0,
+    "the unpolled receive never queued its block"
+  );
 
   block_on(&driver, driver.sock_close(client)).expect("client close failed");
   block_on(&driver, driver.sock_close(server)).expect("server close failed");
-  if multi {
-    // The close above detaches the connection; pumping retires the armed entry
-    // and returns the block nobody harvested.
-    pump_until_idle(&driver);
-    assert_eq!(
-      uring(&driver).recv_multi_armed_cnt(),
-      0,
-      "closed socket kept its multishot entry armed"
-    );
-    assert_eq!(driver.live_slot_cnt(), 0, "closed socket kept a slot");
-    assert_eq!(pool.live_buf_cnt(), 0, "close leaked the queued block");
-  }
+  // The close above detaches the connection; pumping retires the armed entry
+  // and returns the block nobody harvested.
+  pump_until_idle(&driver);
+  assert_eq!(
+    uring(&driver).recv_multi_armed_cnt(),
+    0,
+    "closed socket kept its multishot entry armed"
+  );
+  assert_eq!(driver.live_slot_cnt(), 0, "closed socket kept a slot");
+  assert_eq!(pool.live_buf_cnt(), 0, "close leaked the queued block");
 }
 
 #[test]
 fn pbuf_ring_eof_returns_empty_buf_no_leak() {
-  let Some(driver) = try_uring(DriverCfg::new()) else {
-    return;
-  };
+  let driver = require_uring(DriverCfg::new());
+  assert!(
+    uring(&driver).supports_op(op_code::OP_RECV),
+    "io_uring must support IORING_OP_RECV"
+  );
   let (client, server) = connected_pair(&driver, SockCfg::new());
   let pool = driver.buf_pool_new(4, 4096).expect("pool creation failed");
 
@@ -333,6 +396,14 @@ fn pbuf_ring_eof_returns_empty_buf_no_leak() {
   block_on(&driver, driver.tcp_shutdown(&client, Shutdown::Write)).expect("shutdown failed");
   let buf = block_on(&driver, driver.tcp_recv_managed(&server, &pool)).expect("eof receive failed");
   assert!(buf.is_empty(), "end of stream returned bytes");
+  assert!(
+    uring(&driver).recv_multi_submit_cnt() > 0,
+    "eof managed receive must submit multishot receive SQE"
+  );
+  assert!(
+    uring(&driver).recv_multi_complete_cnt() > 0,
+    "eof managed receive must reap multishot receive CQE"
+  );
   drop(buf);
   assert_eq!(pool.live_buf_cnt(), 0, "eof buffer leaked its rental");
 
@@ -342,9 +413,11 @@ fn pbuf_ring_eof_returns_empty_buf_no_leak() {
 
 #[test]
 fn tcp_send_zc_large_transfer_and_small_fallback() {
-  let Some(driver) = try_uring(DriverCfg::new()) else {
-    return;
-  };
+  let driver = require_uring(DriverCfg::new());
+  assert!(
+    uring(&driver).supports_op(op_code::OP_SEND_ZC),
+    "kernel must support IORING_OP_SEND_ZC"
+  );
   let cfg = SockCfg::new()
     .with_snd_buf(Some(1 << 20))
     .with_rcv_buf(Some(1 << 20));
@@ -355,6 +428,9 @@ fn tcp_send_zc_large_transfer_and_small_fallback() {
   const LEN: usize = 64 * 1024;
   let pattern: Vec<u8> = (0..LEN).map(|idx| (idx % 251) as u8).collect();
   let drops = Rc::new(Cell::new(0usize));
+  let zc_submit_before = uring(&driver).send_zc_submit_cnt();
+  let zc_complete_before = uring(&driver).send_zc_complete_cnt();
+  let zc_enomem_before = uring(&driver).send_zc_enomem_cnt();
   let mut tx_buf = DropTrackBuf::new(pattern.clone(), Rc::clone(&drops));
   let mut sent = 0usize;
   while !tx_buf.is_done() {
@@ -372,6 +448,31 @@ fn tcp_send_zc_large_transfer_and_small_fallback() {
     1,
     "large zero-copy buffer must drop exactly once"
   );
+  assert!(
+    uring(&driver).send_zc_enabled(),
+    "OP_SEND_ZC must stay enabled after large transfer"
+  );
+  let zc_submit_delta = uring(&driver).send_zc_submit_cnt() - zc_submit_before;
+  let zc_complete_delta = uring(&driver).send_zc_complete_cnt() - zc_complete_before;
+  assert!(
+    zc_submit_delta > 0,
+    "64 KiB tcp_send_zc must submit at least one OP_SEND_ZC SQE"
+  );
+  assert!(
+    zc_complete_delta >= zc_submit_delta,
+    "every submitted OP_SEND_ZC SQE must complete"
+  );
+  if memlock_allows(LEN) {
+    assert_eq!(
+      uring(&driver).send_zc_enomem_cnt(),
+      zc_enomem_before,
+      "OP_SEND_ZC must not fall back with -ENOMEM when memlock allows pinning"
+    );
+    assert!(
+      zc_complete_delta >= zc_submit_delta * 2,
+      "successful OP_SEND_ZC must deliver both initial CQE and NOTIF CQE"
+    );
+  }
 
   let mut got = Vec::with_capacity(LEN);
   while got.len() < LEN {
@@ -383,10 +484,16 @@ fn tcp_send_zc_large_transfer_and_small_fallback() {
   assert_eq!(got, pattern, "zero-copy transfer changed the payload");
 
   // A short payload stays below the threshold and takes the plain send path.
+  let small_submit_before = uring(&driver).send_zc_submit_cnt();
   let small = b"tiny-zc-fallback".to_vec();
   let small_len = small.len();
   let (res, buf) = block_on(&driver, driver.tcp_send_zc(&client, small));
   assert_eq!(res.expect("small send failed"), small_len);
+  assert_eq!(
+    uring(&driver).send_zc_submit_cnt(),
+    small_submit_before,
+    "payload below SEND_ZC_MIN_LEN must bypass OP_SEND_ZC"
+  );
   assert_eq!(&buf[..small_len], b"tiny-zc-fallback");
   let (res, buf) = block_on(&driver, driver.tcp_recv(&server, vec![0u8; 32]));
   let cnt = res.expect("small receive failed");
@@ -508,14 +615,19 @@ fn spawn_drain(fd: RawFd, len: usize) -> thread::JoinHandle<usize> {
 
 #[test]
 fn tcp_send_zc_drop_in_flight_holds_buf_until_notif() {
-  let Some(driver) = try_uring(DriverCfg::new()) else {
-    return;
-  };
+  let driver = require_uring(DriverCfg::new());
+  assert!(
+    uring(&driver).supports_op(op_code::OP_SEND_ZC),
+    "kernel must support IORING_OP_SEND_ZC"
+  );
   let cfg = SockCfg::new()
     .with_snd_buf(Some(1 << 20))
     .with_rcv_buf(Some(1 << 20));
   let (client, server) = connected_pair(&driver, cfg);
   const LEN: usize = 256 * 1024;
+  let zc_submit_before = uring(&driver).send_zc_submit_cnt();
+  let zc_complete_before = uring(&driver).send_zc_complete_cnt();
+  let zc_enomem_before = uring(&driver).send_zc_enomem_cnt();
 
   // (1) A future that is never polled owns the payload until it is dropped.
   let unpolled = Rc::new(Cell::new(0usize));
@@ -574,6 +686,26 @@ fn tcp_send_zc_drop_in_flight_holds_buf_until_notif() {
     // Dropping `fut` here takes `PendingNotif -> OrphanNotif` on a kernel that
     // staged the notification, which must not release the payload.
   };
+  if memlock_allows(LEN) {
+    assert_eq!(
+      uring(&driver).send_zc_enomem_cnt(),
+      zc_enomem_before,
+      "OP_SEND_ZC must not fall back with -ENOMEM when memlock allows pinning"
+    );
+    assert!(
+      uring(&driver).send_zc_submit_cnt() > zc_submit_before,
+      "in-flight OP_SEND_ZC must submit an SQE"
+    );
+    if !staged {
+      // Loopback delivery may orphan-copy zero-copy frags into the receive queue
+      // and publish NOTIF before the peer calls `read()`, which must still
+      // account both stage-1 and NOTIF CQEs.
+      assert!(
+        uring(&driver).send_zc_complete_cnt() - zc_complete_before >= 2,
+        "early-completed OP_SEND_ZC must complete both stage-1 CQE and NOTIF CQE"
+      );
+    }
+  }
   if staged {
     assert!(
       driver.live_slot_cnt() > 0,
@@ -590,6 +722,21 @@ fn tcp_send_zc_drop_in_flight_holds_buf_until_notif() {
   // publish the notification that finally releases the buffer.
   let drain = spawn_drain(server.raw_fd(), LEN);
   pump_until_idle(&driver);
+  assert!(
+    uring(&driver).send_zc_submit_cnt() > zc_submit_before,
+    "in-flight OP_SEND_ZC must submit an SQE"
+  );
+  if staged {
+    assert!(
+      uring(&driver).send_zc_complete_cnt() - zc_complete_before >= 2,
+      "orphaned OP_SEND_ZC must complete both stage-1 CQE and NOTIF CQE"
+    );
+  } else {
+    assert!(
+      uring(&driver).send_zc_complete_cnt() > zc_complete_before,
+      "OP_SEND_ZC must record its completion"
+    );
+  }
   // Closing the client first makes a partial single-shot `OP_SEND_ZC` send FIN,
   // so the drain thread exits at EOF instead of blocking until `OP_TIMEOUT`.
   block_on(&driver, driver.sock_close(client)).expect("client close failed");

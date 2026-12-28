@@ -21,6 +21,12 @@ use hio_trait::{DriverCfg, IoError, IoResult, PollMode, SetupTier};
 use libc::iovec;
 use libc::off_t;
 
+#[cfg(any(feature = "tcp", feature = "uds"))]
+use super::abi::IORING_ACCEPT_MULTISHOT;
+#[cfg(feature = "tcp")]
+use super::abi::IORING_RECV_MULTISHOT;
+#[cfg(any(feature = "net", feature = "fs"))]
+use super::abi::IOSQE_FIXED_FILE;
 use super::abi::{
   Cqe, DEFAULT_PAGE_SIZE, IO_URING_OP_SUPPORTED, IORING_ENTER_EXT_ARG, IORING_ENTER_GETEVENTS,
   IORING_ENTER_NO_IOWAIT, IORING_ENTER_REGISTERED_RING, IORING_ENTER_SQ_WAKEUP,
@@ -47,6 +53,78 @@ mod setup;
 use map::MapRegion;
 pub(crate) use probe::ProbeMap;
 use probe::{register_ring_fd, run_probe};
+
+/// Per-ring SQE submission counters across kernel fast-path categories.
+#[derive(Default)]
+pub(crate) struct SqOpCounters {
+  /// Multishot accept SQEs (`OP_ACCEPT` with `IORING_ACCEPT_MULTISHOT`).
+  #[cfg(any(feature = "tcp", feature = "uds"))]
+  pub(crate) accept_multi: u64,
+  /// Zero-copy send SQEs (`OP_SEND_ZC`).
+  #[cfg(feature = "tcp")]
+  pub(crate) send_zc: u64,
+  /// Multishot receive SQEs (`OP_RECV` with `IORING_RECV_MULTISHOT`).
+  #[cfg(feature = "tcp")]
+  pub(crate) recv_multi: u64,
+  /// Operations submitted with `IOSQE_FIXED_FILE`.
+  #[cfg(any(feature = "net", feature = "fs"))]
+  pub(crate) fixed_fd: u64,
+  /// Linked deadline SQEs (`OP_LINK_TIMEOUT`).
+  pub(crate) link_timeout: u64,
+}
+
+impl SqOpCounters {
+  /// Records one SQE staged into the submission ring.
+  #[inline]
+  fn record(&mut self, sqe: &Sqe) {
+    #[cfg(any(feature = "net", feature = "fs"))]
+    if sqe.flag & IOSQE_FIXED_FILE != 0 {
+      self.fixed_fd += 1;
+    }
+    match sqe.opcode {
+      #[cfg(any(feature = "tcp", feature = "uds"))]
+      op_code::OP_ACCEPT if sqe.ioprio & IORING_ACCEPT_MULTISHOT != 0 => {
+        self.accept_multi += 1;
+      }
+      #[cfg(feature = "tcp")]
+      op_code::OP_RECV if sqe.ioprio & IORING_RECV_MULTISHOT != 0 => {
+        self.recv_multi += 1;
+      }
+      #[cfg(feature = "tcp")]
+      op_code::OP_SEND_ZC => {
+        self.send_zc += 1;
+      }
+      op_code::OP_LINK_TIMEOUT => {
+        self.link_timeout += 1;
+      }
+      _ => {}
+    }
+  }
+
+  /// Flushes staged counts into the kernel-submitted totals on `flush_sq`.
+  #[inline]
+  pub(super) fn commit_from(&mut self, staged: &mut Self) {
+    #[cfg(any(feature = "tcp", feature = "uds"))]
+    {
+      self.accept_multi += staged.accept_multi;
+      staged.accept_multi = 0;
+    }
+    #[cfg(feature = "tcp")]
+    {
+      self.send_zc += staged.send_zc;
+      staged.send_zc = 0;
+      self.recv_multi += staged.recv_multi;
+      staged.recv_multi = 0;
+    }
+    #[cfg(any(feature = "net", feature = "fs"))]
+    {
+      self.fixed_fd += staged.fixed_fd;
+      staged.fixed_fd = 0;
+    }
+    self.link_timeout += staged.link_timeout;
+    staged.link_timeout = 0;
+  }
+}
 
 /// Raw ring state shared with the kernel through mapped pages.
 pub(crate) struct RawRing {
@@ -108,6 +186,10 @@ pub(crate) struct RawRing {
   /// This side is the single consumer, so it owns the cursor and only publishes
   /// it to the kernel after draining the entries it names.
   cq_head_raw: u32,
+  /// SQE counts staged in userspace and not yet published to the kernel tail.
+  sq_staged: SqOpCounters,
+  /// SQE counts published to the kernel ring.
+  pub(crate) sq_submitted: SqOpCounters,
   /// Operation support table.
   pub probe: ProbeMap,
   /// Ring descriptor and wake state, shared with every wake handle.
@@ -143,6 +225,22 @@ impl RawRing {
     self.register(IORING_UNREGISTER_BUFFERS, null(), 0)
   }
 
+  /// Writes one SQE into the next ring slot and records its staged counters.
+  ///
+  /// # Safety
+  ///
+  /// The caller must have verified that the submission queue has a free slot.
+  #[inline]
+  unsafe fn write_sqe_at(&mut self, sqe: Sqe) {
+    self.sq_staged.record(&sqe);
+    let idx = (self.sq_tail_raw & self.sq_mask) as usize;
+    // SAFETY: `idx` is inside the SQEs mapping and the caller proved the slot
+    // is free; the SQ index array was filled with its identity mapping once at
+    // setup.
+    unsafe { self.sqe_ptr.add(idx).write(sqe) };
+    self.sq_tail_raw = self.sq_tail_raw.wrapping_add(1);
+  }
+
   /// Copies one entry into the submission ring.
   ///
   /// Returns the entry back when the ring has no room, so the caller can retry
@@ -156,13 +254,8 @@ impl RawRing {
         return Err(sqe);
       }
     }
-    let idx = (self.sq_tail_raw & self.sq_mask) as usize;
-    // SAFETY: `idx` is inside the SQEs mapping and the slot is free because the
-    // distance to the shared head is below the depth. The SQ index array was
-    // filled with its identity mapping once at setup, so the slot already
-    // points at this entry.
-    unsafe { self.sqe_ptr.add(idx).write(sqe) };
-    self.sq_tail_raw = self.sq_tail_raw.wrapping_add(1);
+    // SAFETY: the free-space check above guarantees a free SQ slot.
+    unsafe { self.write_sqe_at(sqe) };
     Ok(())
   }
 
@@ -180,11 +273,8 @@ impl RawRing {
       self.sq_tail_raw.wrapping_sub(self.cached_sq_head) < self.sq_entry_cnt,
       "the caller reserved a free SQ slot"
     );
-    let idx = (self.sq_tail_raw & self.sq_mask) as usize;
-    // SAFETY: the caller proved the slot free, and the SQ index array was
-    // filled with its identity mapping once at setup.
-    unsafe { self.sqe_ptr.add(idx).write(sqe) };
-    self.sq_tail_raw = self.sq_tail_raw.wrapping_add(1);
+    // SAFETY: the caller proved the slot is free above.
+    unsafe { self.write_sqe_at(sqe) };
   }
 
   /// Consumes every published completion, passing each entry to `f`.

@@ -53,10 +53,7 @@ fn drive(driver: &hio_uring::UringDriver) {
 /// A wait must follow the original description after its number is reused.
 #[test]
 fn raw_fd_wait_survives_caller_close_and_fd_reuse() {
-  let Ok((driver, _wake)) = UringPlatform::new_driver(&DriverCfg::new()) else {
-    // Host without io_uring.
-    return;
-  };
+  let (driver, _wake) = UringPlatform::new_driver(&DriverCfg::new()).expect("io_uring driver");
   let (read_end, write_end) = make_pipe();
   let watched = read_end.as_raw_fd();
 

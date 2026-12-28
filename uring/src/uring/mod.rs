@@ -90,6 +90,8 @@ use op_code::OP_CLOSE;
 use op_code::OP_OPENAT;
 #[cfg(feature = "tcp")]
 use op_code::OP_RECV;
+#[cfg(feature = "tcp")]
+use op_code::OP_SEND_ZC;
 use op_code::{OP_NOP, OP_POLL_ADD, OP_TIMEOUT};
 
 #[cfg(feature = "tcp")]
@@ -352,6 +354,13 @@ impl UringDriver {
       wake_poll_multi: true,
       msg_wake_cnt: 0,
       event_wake_cnt: 0,
+      #[cfg(any(feature = "tcp", feature = "uds"))]
+      accept_multi_complete_cnt: 0,
+      #[cfg(feature = "tcp")]
+      send_zc_complete_cnt: 0,
+      #[cfg(feature = "tcp")]
+      recv_multi_complete_cnt: 0,
+      link_timeout_complete_cnt: 0,
       #[cfg(any(feature = "net", feature = "fs"))]
       fixed_fd: FixedFdTable::new(cfg.fixed_fd_cap),
       #[cfg(feature = "net")]
@@ -514,6 +523,18 @@ impl UringDriver {
     self.inner.borrow().event_wake_cnt
   }
 
+  /// Linked deadline SQEs this loop submitted to the kernel.
+  #[inline]
+  pub fn link_timeout_submit_cnt(&self) -> u64 {
+    self.inner.borrow().ring.sq_submitted.link_timeout
+  }
+
+  /// Linked deadline CQEs this loop reaped.
+  #[inline]
+  pub fn link_timeout_complete_cnt(&self) -> u64 {
+    self.inner.borrow().link_timeout_complete_cnt
+  }
+
   /// Geometry this driver was built with.
   #[inline]
   pub fn cfg(&self) -> DriverCfg {
@@ -661,7 +682,7 @@ impl UringDriver {
     // The SQE already reached the ring, so a later submit error must not skip
     // this mark: the kernel may still report the entry and the slot would leak
     // without an owner.
-    inner.link_ts.abandon(new_tag.tag, new_tag.r#gen);
+    inner.link_ts.mark_update(new_tag.tag, new_tag.r#gen);
     inner.ring.submit_zero_retry_eintr()?;
     inner.reclaim_msg_targets();
     Ok(())

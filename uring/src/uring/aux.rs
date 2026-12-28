@@ -26,6 +26,12 @@ impl UringDriver {
   pub fn fixed_fd_active(&self) -> bool {
     self.fixed_fd_on.get()
   }
+
+  /// Operations actually submitted to the kernel with `IOSQE_FIXED_FILE`.
+  #[inline]
+  pub fn fixed_fd_op_cnt(&self) -> u64 {
+    self.inner.borrow().ring.sq_submitted.fixed_fd
+  }
 }
 
 #[cfg(feature = "fs")]
@@ -104,6 +110,39 @@ impl UringDriver {
   }
 }
 
+#[cfg(any(feature = "tcp", feature = "uds"))]
+impl UringDriver {
+  /// Multishot accept entries currently armed in the kernel.
+  #[inline]
+  pub fn accept_multi_armed_cnt(&self) -> usize {
+    self
+      .inner
+      .borrow()
+      .accept_slab
+      .iter()
+      .filter(|(_, entry)| entry.is_armed())
+      .count()
+  }
+
+  /// Whether the kernel rejected the multishot accept form on this loop.
+  #[inline]
+  pub fn accept_multi_off(&self) -> bool {
+    self.inner.borrow().accept_multi_off
+  }
+
+  /// Multishot accept SQEs this loop submitted to the kernel.
+  #[inline]
+  pub fn accept_multi_submit_cnt(&self) -> u64 {
+    self.inner.borrow().ring.sq_submitted.accept_multi
+  }
+
+  /// Multishot accept CQEs this loop reaped.
+  #[inline]
+  pub fn accept_multi_complete_cnt(&self) -> u64 {
+    self.inner.borrow().accept_multi_complete_cnt
+  }
+}
+
 #[cfg(feature = "tcp")]
 impl UringDriver {
   /// Multishot receive entries currently armed in the kernel.
@@ -116,6 +155,18 @@ impl UringDriver {
       .iter()
       .filter(|(_, entry)| entry.is_armed())
       .count()
+  }
+
+  /// Multishot receive SQEs this loop submitted to the kernel.
+  #[inline]
+  pub fn recv_multi_submit_cnt(&self) -> u64 {
+    self.inner.borrow().ring.sq_submitted.recv_multi
+  }
+
+  /// Multishot receive CQEs this loop reaped.
+  #[inline]
+  pub fn recv_multi_complete_cnt(&self) -> u64 {
+    self.inner.borrow().recv_multi_complete_cnt
   }
 }
 
@@ -152,9 +203,13 @@ impl UringDriver {
       opcode: IO_URING_NAPI_REGISTER_OP,
       ..IoUringNapi::default()
     };
+    // The kernel copies the previous NAPI settings back into the register arg
+    // buffer on success, so keep a separate scratch copy for the syscall and
+    // retain the requested settings in `inner.napi_reg`.
+    let mut arg_io = arg;
     match inner
       .ring
-      .register(IORING_REGISTER_NAPI, (&raw const arg).cast::<c_void>(), 1)
+      .register(IORING_REGISTER_NAPI, (&raw mut arg_io).cast::<c_void>(), 1)
     {
       Ok(_) => {
         inner.napi_reg = Some(arg);

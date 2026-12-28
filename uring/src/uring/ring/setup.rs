@@ -413,6 +413,8 @@ impl RawRing {
       sq_published: 0,
       cached_sq_head: 0,
       cq_head_raw: 0,
+      sq_staged: SqOpCounters::default(),
+      sq_submitted: SqOpCounters::default(),
       probe,
       wake_inner,
     })

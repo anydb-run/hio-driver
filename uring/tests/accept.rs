@@ -3,9 +3,7 @@
 
 //! Multishot accept integration test.
 //!
-//! The listener serves a burst of connections through one accept entry; a
-//! kernel that rejects the multishot form falls back to the single-shot accept
-//! inside the same test.
+//! The listener serves repeated connection bursts through multishot accept.
 
 #![expect(
   clippy::disallowed_methods,
@@ -23,7 +21,7 @@ use std::{
 
 use drive::block_on;
 use hio_trait::{Domain, DriverCfg, NetDriver, Platform, SockCfg, SockType, TcpDriver};
-use hio_uring::{UringDriver, UringPlatform};
+use hio_uring::{UringDriver, UringPlatform, op_code};
 
 /// Wall-clock bound of one asynchronous operation.
 const OP_TIMEOUT: Duration = Duration::from_secs(5);
@@ -41,6 +39,10 @@ const MSG: &[u8] = b"hi";
 #[test]
 fn repeated_accepts_serve_a_connection_burst() {
   let (driver, _wake) = UringPlatform::new_driver(&DriverCfg::new()).expect("driver creation");
+  assert!(
+    driver.supports_op(op_code::OP_ACCEPT),
+    "io_uring must advertise IORING_OP_ACCEPT"
+  );
   let unbound = driver
     .sock_open(
       Domain::V4,
@@ -92,6 +94,22 @@ fn repeated_accepts_serve_a_connection_burst() {
   for echo in peer.join().expect("peer thread") {
     assert_eq!(&echo, MSG, "an accepted connection lost its payload");
   }
+  assert!(
+    !driver.accept_multi_off(),
+    "multishot accept must stay enabled without falling back to single-shot"
+  );
+  assert!(
+    driver.accept_multi_armed_cnt() >= 1,
+    "multishot accept must remain armed while listener is open"
+  );
+  assert!(
+    driver.accept_multi_submit_cnt() >= 1,
+    "multishot accept must submit >= 1 SQE"
+  );
+  assert!(
+    driver.accept_multi_complete_cnt() >= CONN_CNT as u64,
+    "multishot accept must reap >= CONN_CNT CQEs"
+  );
   for conn in conn_li {
     block_on(&driver, driver.sock_close(conn)).expect("close connection");
   }

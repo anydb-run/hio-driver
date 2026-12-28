@@ -9,7 +9,6 @@
 
 #[path = "support/drive.rs"]
 mod drive;
-pub mod support;
 
 use std::{
   future::Future,
@@ -19,9 +18,8 @@ use std::{
 };
 
 use drive::block_on;
-use hio_trait::{ErrorKind, IoDriver, MountEventKind, MountWatchDriver};
+use hio_trait::{DriverCfg, ErrorKind, IoDriver, MountEventKind, MountWatchDriver};
 use hio_uring::UringDriver;
-use support::new_driver;
 
 /// Wall-clock bound of one asynchronous operation.
 const OP_TIMEOUT: Duration = Duration::from_secs(10);
@@ -31,9 +29,7 @@ const WAIT_SLICE: Duration = Duration::from_millis(20);
 
 #[test]
 fn mount_list_reports_a_mount_point() {
-  let Some(driver) = new_driver() else {
-    return;
-  };
+  let (driver, _wake) = UringDriver::new(&DriverCfg::new()).expect("io_uring driver");
   let event_li = block_on(&driver, driver.mount_list()).expect("snapshot the mount table");
   assert!(
     !event_li.is_empty(),
@@ -72,9 +68,7 @@ fn mount_list_reports_a_mount_point() {
 
 #[test]
 fn mount_watch_open_close_and_drop_is_idempotent() {
-  let Some(driver) = new_driver() else {
-    return;
-  };
+  let (driver, _wake) = UringDriver::new(&DriverCfg::new()).expect("io_uring driver");
   let first = driver
     .mount_watch_open()
     .expect("open the first mount watch");
@@ -97,9 +91,7 @@ fn mount_watch_open_close_and_drop_is_idempotent() {
 
 #[test]
 fn cancelled_wait_leaves_the_driver_usable() {
-  let Some(driver) = new_driver() else {
-    return;
-  };
+  let (driver, _wake) = UringDriver::new(&DriverCfg::new()).expect("io_uring driver");
   let watch = driver.mount_watch_open().expect("open the mount watch");
   let mut out_li = Vec::new();
   let deadline = Instant::now() + OP_TIMEOUT;
@@ -148,12 +140,8 @@ fn cancelled_wait_leaves_the_driver_usable() {
 
 #[test]
 fn foreign_driver_is_rejected() {
-  let Some(owner) = new_driver() else {
-    return;
-  };
-  let Some(other) = new_driver() else {
-    return;
-  };
+  let (owner, _owner_wake) = UringDriver::new(&DriverCfg::new()).expect("owner io_uring driver");
+  let (other, _other_wake) = UringDriver::new(&DriverCfg::new()).expect("other io_uring driver");
   let watch = owner.mount_watch_open().expect("open the mount watch");
   let mut out_li = Vec::new();
   let err = block_on(&other, other.mount_watch_next(&watch, &mut out_li))

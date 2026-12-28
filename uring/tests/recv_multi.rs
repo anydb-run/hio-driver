@@ -5,21 +5,14 @@
 //!
 //! A sustained 64-byte echo keeps one multishot receive entry armed per
 //! connection: the kernel selects the next block from the provided buffer ring
-//! and reports it without a fresh submission per read. A kernel that rejects
-//! the multishot form keeps the same test passing through the single-shot
-//! buffer-selection path.
+//! and reports it without a fresh submission per read.
 
 #![expect(
   clippy::disallowed_methods,
   reason = "the test spawns a real peer thread to drive the echo"
 )]
-#![expect(
-  clippy::disallowed_macros,
-  reason = "the test binary reports skipped kernel paths on stderr"
-)]
 #[path = "support/drive.rs"]
 mod drive;
-pub mod support;
 
 use std::{
   fs::read_dir,
@@ -38,7 +31,6 @@ use hio_trait::{
   Domain, DriverCfg, ErrorKind, IoDriver, NetDriver, SetupTier, SockCfg, SockType, TcpDriver,
 };
 use hio_uring::UringDriver;
-use support::{new_driver, new_driver_with};
 
 /// Wall-clock bound of one asynchronous operation.
 const OP_TIMEOUT: Duration = Duration::from_secs(20);
@@ -66,9 +58,7 @@ fn fd_cnt() -> usize {
 
 #[test]
 fn sustained_64b_echo_keeps_one_receive_entry() {
-  let Some(driver) = new_driver() else {
-    return;
-  };
+  let (driver, _wake) = UringDriver::new(&DriverCfg::new()).expect("io_uring driver");
   let unbound = driver
     .sock_open(
       Domain::V4,
@@ -101,16 +91,34 @@ fn sustained_64b_echo_keeps_one_receive_entry() {
 
   for seq in 0..MSG_CNT {
     let buf = block_on(&driver, driver.tcp_recv_managed(&conn, &pool)).expect("managed receive");
+    if seq == 0 {
+      assert!(
+        pool.pbuf_active(),
+        "BufRing must be active for managed multishot receive"
+      );
+    }
     assert_eq!(buf.len(), MSG_LEN, "one 64-byte message per completion");
     assert_eq!(&buf[..], &payload(seq), "the payload order is preserved");
-    if seq == 0 && driver.recv_multi_armed_cnt() == 0 {
-      // A kernel without the multishot form keeps the single-shot fallback,
-      // which the same loop still exercises.
-      eprintln!("multishot receive unavailable; running the single-shot path");
-    }
+    assert!(
+      driver.recv_multi_armed_cnt() > 0,
+      "multishot receive must stay armed on seq={seq} without falling back to single-shot"
+    );
     let (res, _buf) = block_on(&driver, driver.tcp_send(&conn, buf.to_vec()));
     assert_eq!(res.expect("echo send"), MSG_LEN);
   }
+  assert_eq!(
+    pool.enobuf_cnt(),
+    0,
+    "8-slot BufRing must sustain 64B echo without ENOBUF fallback"
+  );
+  assert!(
+    driver.recv_multi_submit_cnt() >= 1,
+    "multishot receive must submit >= 1 SQE"
+  );
+  assert!(
+    driver.recv_multi_complete_cnt() >= MSG_CNT as u64,
+    "multishot receive must reap >= MSG_CNT CQEs"
+  );
 
   peer.join().expect("peer thread");
   block_on(&driver, driver.sock_close(conn)).expect("close connection");
@@ -125,9 +133,7 @@ fn sustained_64b_echo_keeps_one_receive_entry() {
 /// its descriptor reference and the connection is never closed.
 #[test]
 fn closing_a_connection_retires_its_armed_receive_entry() {
-  let Some(driver) = new_driver() else {
-    return;
-  };
+  let (driver, _wake) = UringDriver::new(&DriverCfg::new()).expect("io_uring driver");
   let unbound = driver
     .sock_open(
       Domain::V4,
@@ -164,20 +170,24 @@ fn closing_a_connection_retires_its_armed_receive_entry() {
       "an idle peer parks the managed receive"
     );
   }
+  assert!(
+    pool.pbuf_active(),
+    "BufRing must be active after arming managed receive"
+  );
   for _ in 0..8 {
     if driver.recv_multi_armed_cnt() > 0 {
       break;
     }
     driver.submit_wait(Some(WAIT_SLICE)).expect("wait");
   }
-  if driver.recv_multi_armed_cnt() == 0 {
-    eprintln!("multishot receive unavailable; skipping the close check");
-    hold_tx.send(()).expect("release peer");
-    peer.join().expect("peer thread");
-    block_on(&driver, driver.sock_close(conn)).expect("close connection");
-    block_on(&driver, driver.sock_close(listener)).expect("close listener");
-    return;
-  }
+  assert!(
+    driver.recv_multi_armed_cnt() > 0,
+    "multishot receive must arm before close check"
+  );
+  assert!(
+    driver.recv_multi_submit_cnt() >= 1,
+    "armed multishot receive must submit >= 1 SQE"
+  );
 
   let fd_before = fd_cnt();
   block_on(&driver, driver.sock_close(conn)).expect("close connection");
@@ -189,6 +199,10 @@ fn closing_a_connection_retires_its_armed_receive_entry() {
     );
     driver.submit_wait(Some(WAIT_SLICE)).expect("wait");
   }
+  assert!(
+    driver.recv_multi_complete_cnt() >= 1,
+    "retired multishot receive must reap >= 1 CQE"
+  );
   assert!(
     fd_cnt() < fd_before,
     "closing the connection released its descriptor"
@@ -209,9 +223,7 @@ fn closing_a_connection_retires_its_armed_receive_entry() {
 /// socket pinned to the loop and `try_detach_sock` blocks forever.
 #[test]
 fn a_rejected_form_releases_a_dropped_receive_entry() {
-  let Some(driver) = new_driver() else {
-    return;
-  };
+  let (driver, _wake) = UringDriver::new(&DriverCfg::new()).expect("io_uring driver");
   let unbound = driver
     .sock_open(
       Domain::V4,
@@ -235,6 +247,10 @@ fn a_rejected_form_releases_a_dropped_receive_entry() {
       "the arm parks on a listening socket"
     );
   }
+  assert!(
+    pool.pbuf_active(),
+    "BufRing must be active for listener rejection check"
+  );
 
   let deadline = Instant::now() + OP_TIMEOUT;
   loop {
@@ -273,9 +289,7 @@ fn settle_detach_preserves_payload_selected_before_the_cancel() {
     setup_tier: SetupTier::Portable,
     ..DriverCfg::new()
   };
-  let Some(driver) = new_driver_with(&cfg) else {
-    return;
-  };
+  let (driver, _wake) = UringDriver::new(&cfg).expect("io_uring driver");
   let unbound = driver
     .sock_open(
       Domain::V4,
@@ -315,6 +329,10 @@ fn settle_detach_preserves_payload_selected_before_the_cancel() {
       "an idle peer parks the managed receive"
     );
   }
+  assert!(
+    pool.pbuf_active(),
+    "BufRing must be active for settle-detach check"
+  );
   let deadline = Instant::now() + OP_TIMEOUT;
   while driver.recv_multi_armed_cnt() == 0 {
     assert!(Instant::now() < deadline, "the receive entry never armed");

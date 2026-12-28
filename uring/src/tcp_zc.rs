@@ -244,6 +244,18 @@ impl UringDriver {
   pub fn send_zc_cooldown_rem(&self) -> u32 {
     SEND_ZC_GATE.with(|cell| cell.get().skip_rem)
   }
+
+  /// Zero-copy send SQEs this loop submitted to the kernel.
+  #[inline]
+  pub fn send_zc_submit_cnt(&self) -> u64 {
+    self.inner.borrow().ring.sq_submitted.send_zc
+  }
+
+  /// Zero-copy send CQEs (including notifications) this loop reaped.
+  #[inline]
+  pub fn send_zc_complete_cnt(&self) -> u64 {
+    self.inner.borrow().send_zc_complete_cnt
+  }
 }
 
 /// Result of one provided-buffer receive.

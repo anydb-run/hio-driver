@@ -11,7 +11,6 @@
 
 #[path = "support/drive.rs"]
 mod drive;
-pub mod support;
 
 use std::{
   env, fs,
@@ -23,10 +22,9 @@ use std::{
 };
 
 use drive::block_on;
-use hio_trait::{NetDriver, PathView, UdsDriver, UdsHandlePassDriver};
+use hio_trait::{DriverCfg, NetDriver, PathView, UdsDriver, UdsHandlePassDriver};
 use hio_uring::UringDriver;
 use libc::{F_GETFD, c_void, fcntl, memfd_create, pread};
-use support::new_driver;
 
 /// Wall-clock bound of one asynchronous operation.
 const OP_TIMEOUT: Duration = Duration::from_secs(10);
@@ -104,9 +102,7 @@ impl Drop for SocketPath {
 /// Several handles travelling with one payload arrive intact.
 #[test]
 fn handle_list_round_trip_keeps_payload() {
-  let Some(driver) = new_driver() else {
-    return;
-  };
+  let (driver, _wake) = UringDriver::new(&DriverCfg::new()).expect("io_uring driver");
   let path = SocketPath::new();
   let listener = driver.uds_bind(view(&path)).expect("uds bind failed");
   driver.uds_listen(&listener, 4).expect("uds listen failed");

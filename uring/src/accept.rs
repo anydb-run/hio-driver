@@ -105,6 +105,12 @@ pub(crate) struct MultiAccept {
 }
 
 impl MultiAccept {
+  /// Whether the entry is currently armed in the kernel.
+  #[inline]
+  pub(crate) fn is_armed(&self) -> bool {
+    self.state.armed
+  }
+
   /// Whether the entry still needs an arm entry in the ring.
   #[inline]
   fn wants_arm(&self) -> bool {

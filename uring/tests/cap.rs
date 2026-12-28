@@ -8,15 +8,12 @@
 //! feature-gated entry is checked against the cargo feature that enables it, so
 //! a new module cannot advertise a capability its build does not carry.
 
-pub mod support;
-
 #[cfg(feature = "signal")]
 use hio_trait::SignalKind;
-use hio_trait::{IoDriver, PollMode, ReactorKind, SignalSet};
+use hio_trait::{DriverCfg, IoDriver, PollMode, ReactorKind, SignalSet};
 use hio_uring::UringDriver;
 #[cfg(any(feature = "fs", feature = "tcp"))]
 use hio_uring::op_code;
-use support::new_driver;
 
 /// Signals a POSIX host can deliver, as advertised by the signal engine.
 #[cfg(feature = "signal")]
@@ -29,9 +26,7 @@ fn posix_signal() -> SignalSet {
 #[test]
 fn cap_names_the_completion_backend() {
   assert_eq!(UringDriver::CAP.reactor, ReactorKind::IoUring);
-  let Some(driver) = new_driver() else {
-    return;
-  };
+  let (driver, _wake) = UringDriver::new(&DriverCfg::new()).expect("io_uring driver");
   assert_eq!(driver.cap().reactor, ReactorKind::IoUring);
 }
 
@@ -67,9 +62,7 @@ fn cap_matches_the_compiled_feature_set() {
 
 #[test]
 fn cap_equals_the_effective_capability() {
-  let Some(driver) = new_driver() else {
-    return;
-  };
+  let (driver, _wake) = UringDriver::new(&DriverCfg::new()).expect("io_uring driver");
   let cap = driver.cap();
   assert_eq!(cap.reactor, ReactorKind::IoUring);
 

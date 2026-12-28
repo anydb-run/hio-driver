@@ -19,6 +19,7 @@ impl RawRing {
     // kernel before the new tail.
     unsafe { &*self.sq_tail }.store(self.sq_tail_raw, Ordering::Release);
     self.sq_published = self.sq_tail_raw;
+    self.sq_submitted.commit_from(&mut self.sq_staged);
     pending
   }
 

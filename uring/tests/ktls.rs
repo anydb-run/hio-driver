@@ -10,16 +10,15 @@
 
 #[path = "support/drive.rs"]
 mod drive;
-pub mod support;
 
 use std::time::Duration;
 
 use drive::block_on;
 use hio_trait::{
-  AsKtlsFd, Domain, ErrorKind, KtlsCipher, KtlsKey, KtlsVersion, NetDriver, SockCfg, SockType,
+  AsKtlsFd, Domain, DriverCfg, ErrorKind, KtlsCipher, KtlsKey, KtlsVersion, NetDriver, SockCfg,
+  SockType,
 };
 use hio_uring::{UringDriver, UringSock};
-use support::new_driver;
 
 /// Wall-clock bound of one asynchronous operation.
 const OP_TIMEOUT: Duration = Duration::from_secs(5);
@@ -58,9 +57,7 @@ fn make_key(seed: u8) -> KtlsKey {
 fn ktls_view_follows_the_socket_lifecycle() {
   assert_ktls_fd::<UringSock>();
 
-  let Some(driver) = new_driver() else {
-    return;
-  };
+  let (driver, _wake) = UringDriver::new(&DriverCfg::new()).expect("io_uring driver");
   let tx = make_key(0x11);
   let rx = make_key(0x44);
 

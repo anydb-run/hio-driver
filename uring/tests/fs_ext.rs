@@ -8,8 +8,6 @@
 //! so the case below proves adoption marks it close-on-exec before handing the
 //! handle back.
 
-pub mod support;
-
 use std::{
   fs,
   os::fd::{AsRawFd, IntoRawFd, RawFd},
@@ -17,8 +15,8 @@ use std::{
 
 use fs::File;
 use hio_test_support::tmp_path;
-use hio_trait::FsExtDriver;
-use support::new_driver;
+use hio_trait::{DriverCfg, FsExtDriver};
+use hio_uring::UringDriver;
 
 /// Reads one descriptor flag set.
 fn fd_flags(fd: RawFd) -> libc::c_int {
@@ -29,9 +27,7 @@ fn fd_flags(fd: RawFd) -> libc::c_int {
 
 #[test]
 fn file_from_raw_marks_the_adopted_descriptor_close_on_exec() {
-  let Some(driver) = new_driver() else {
-    return;
-  };
+  let (driver, _wake) = UringDriver::new(&DriverCfg::new()).expect("io_uring driver");
   let path = tmp_path("cloexec");
   let raw = File::create(&path).expect("create temp file").into_raw_fd();
   // Clear the flag first so the assertion below proves adoption set it rather

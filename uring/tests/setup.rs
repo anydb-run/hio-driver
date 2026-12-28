@@ -16,7 +16,7 @@ use hio_trait::{
   SetupTier::{Portable, SingleIssuer, Taskrun, TaskrunNoSqarray},
 };
 use hio_uring::UringDriver;
-use support::{new_driver, new_driver_with};
+use support::new_driver_with;
 
 #[test]
 fn the_fallback_chain_is_ordered_and_unique() {
@@ -41,14 +41,10 @@ fn the_fallback_chain_is_ordered_and_unique() {
 
 #[test]
 fn an_explicit_tier_keeps_the_requested_tier() {
-  let Some(_) = new_driver() else {
-    return;
-  };
   for tier in [SingleIssuer, Taskrun, TaskrunNoSqarray, Portable] {
     let cfg = DriverCfg::new().with_setup_tier(tier);
-    let Some(driver) = new_driver_with(&cfg) else {
-      return;
-    };
+    let (driver, _wake) =
+      UringDriver::new(&cfg).expect("explicit SetupTier must succeed on Linux io_uring");
     let actual = driver.cfg();
     assert_eq!(
       actual.setup_tier, tier,
@@ -67,10 +63,6 @@ fn an_explicit_tier_keeps_the_requested_tier() {
 
 #[test]
 fn a_requested_kernel_poll_mode_does_not_downgrade() {
-  let Some(_) = new_driver() else {
-    return;
-  };
-
   let sq = DriverCfg::new().with_poll_mode(PollMode::SqPoll { idle_us: 1_000 });
   if let Some(driver) = new_driver_with(&sq) {
     let cfg = driver.cfg();
@@ -88,16 +80,16 @@ fn a_requested_kernel_poll_mode_does_not_downgrade() {
 
   // User-space busy polling needs no setup flag; it survives a rejected NAPI.
   let busy = DriverCfg::new().with_poll_mode(PollMode::BusyPoll { us: 20 });
-  if let Some(driver) = new_driver_with(&busy) {
-    let cfg = driver.cfg();
-    assert_eq!(cfg.poll_mode, PollMode::BusyPoll { us: 20 });
-    assert_eq!(cfg.napi, driver.cap().napi);
-    assert_eq!(
-      cfg.net_busy_poll_us,
-      if cfg.napi { 20 } else { 0 },
-      "the reported budget follows the accepted NAPI registration"
-    );
-  }
+  let (driver, _wake) =
+    UringDriver::new(&busy).expect("user-space BusyPoll must initialize on Linux io_uring");
+  let cfg = driver.cfg();
+  assert_eq!(cfg.poll_mode, PollMode::BusyPoll { us: 20 });
+  assert_eq!(cfg.napi, driver.cap().napi);
+  assert_eq!(
+    cfg.net_busy_poll_us,
+    if cfg.napi { 20 } else { 0 },
+    "the reported budget follows the accepted NAPI registration"
+  );
 
   #[cfg(feature = "fs")]
   {
@@ -137,20 +129,7 @@ fn an_invalid_geometry_is_rejected_before_setup() {
 /// paths as idempotent no-ops.
 #[test]
 fn wake_delivers_directly_and_close_latches() {
-  let Some((target, wake)) = (match UringDriver::new(&DriverCfg::new()) {
-    Ok(pair) => Some(pair),
-    Err(err)
-      if matches!(
-        err.kind(),
-        ErrorKind::Unsupported | ErrorKind::PermissionDenied
-      ) =>
-    {
-      None
-    }
-    Err(err) => panic!("io_uring driver creation failed: {err}"),
-  }) else {
-    return;
-  };
+  let (target, wake) = UringDriver::new(&DriverCfg::new()).expect("io_uring driver");
   wake.wake().expect("first direct wake");
   wake.wake().expect("second direct wake");
   target

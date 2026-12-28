@@ -3,69 +3,59 @@
 
 //! Opt-in `IORING_REGISTER_NAPI` lifecycle.
 //!
-//! Registration is best effort: a kernel without the command reports that NAPI
-//! busy polling is unavailable and the loop keeps its interrupt-driven path,
-//! while a kernel that accepts it must report the registration as active and
-//! drop it again with the ring.
-
-#![expect(
-  clippy::disallowed_macros,
-  reason = "the test binary reports skipped platform cases on stderr"
-)]
-pub mod support;
+//! Registration must succeed explicitly when NAPI busy polling is requested on
+//! Linux io_uring hosts, keeping `driver.cap().napi` and `net_busy_poll_us`
+//! consistent across construction and idempotent registration.
 
 use std::{thread, time::Duration};
 
 use hio_trait::{DriverCfg, IoDriver};
-use support::{new_driver, new_driver_with};
+use hio_uring::UringDriver;
 
-/// A requested NAPI registration is attempted at construction and the effective
-/// flag follows the kernel answer.
+/// A requested NAPI registration is attempted strictly at construction and
+/// activates both `cfg.napi` and `cap().napi`.
 #[test]
 fn a_construction_request_reports_the_effective_napi_flag() {
   let cfg = DriverCfg::new().with_napi(true).with_net_busy_poll_us(20);
-  let Some(driver) = new_driver_with(&cfg) else {
-    return;
-  };
+  let (driver, _wake) =
+    UringDriver::new(&cfg).expect("UringDriver must enable NAPI when requested");
   let cfg = driver.cfg();
-  assert_eq!(
-    cfg.napi,
+  assert!(cfg.napi, "strict NAPI construction must keep cfg.napi=true");
+  assert!(
     driver.cap().napi,
-    "the effective configuration and capability must agree"
+    "strict NAPI construction must report cap.napi=true"
   );
   assert_eq!(
-    cfg.net_busy_poll_us,
-    if cfg.napi { 20 } else { 0 },
-    "a rejected registration leaves no network poll budget in force"
+    cfg.net_busy_poll_us, 20,
+    "active NAPI registration must keep requested busy poll budget"
   );
 }
 
 #[test]
 fn napi_registration_is_opt_in_and_idempotent() {
-  let Some(driver) = new_driver() else {
-    return;
-  };
-  match driver.register_napi(50) {
-    Ok(true) => {
-      // A second request keeps the existing registration instead of stacking
-      // another one, and the drop of the driver unregisters it.
-      assert!(driver.register_napi(50).expect("second registration"));
-    }
-    // A kernel without the command keeps the interrupt path; the caller must
-    // be able to tell that busy polling was not enabled.
-    Ok(false) => {}
-    Err(err)
-      if matches!(
-        err.raw_os_error(),
-        Some(libc::EPERM | libc::EACCES | libc::ENOSYS | libc::EINVAL)
-      ) =>
-    {
-      eprintln!("NAPI registration refused: {err}");
-    }
-    Err(err) => panic!("unexpected NAPI registration result: {err}"),
-  }
-  // Dropping the driver leaves the ring without NAPI state; the test passes if
-  // the unregister path does not panic.
+  let (driver, _wake) = UringDriver::new(&DriverCfg::new()).expect("default UringDriver");
+  assert!(
+    !driver.cap().napi,
+    "NAPI must remain opt-in at construction"
+  );
+  assert_eq!(driver.cfg().net_busy_poll_us, 0);
+
+  let enabled = driver
+    .register_napi(50)
+    .expect("IORING_REGISTER_NAPI must not fail on capable Linux");
+  assert!(
+    enabled,
+    "IORING_REGISTER_NAPI must enable busy polling instead of silent Ok(false)"
+  );
+  assert!(driver.cap().napi);
+  assert!(driver.cfg().napi);
+  assert_eq!(driver.cfg().net_busy_poll_us, 50);
+
+  // A second request keeps the existing registration instead of stacking
+  // another one, and the drop of the driver unregisters it.
+  assert!(driver.register_napi(50).expect("second registration"));
+  assert_eq!(driver.cfg().net_busy_poll_us, 50);
+
   thread::sleep(Duration::from_millis(1));
   drop(driver);
 }

@@ -62,6 +62,8 @@ enum TsState {
   Fired,
   /// The requesting future is gone while the kernel still owes the entry.
   Abandoned,
+  /// A timeout update owns this timespec until its completion lands.
+  Update,
 }
 
 /// Deadline slots handed to linked timeout entries, plus their bookkeeping.
@@ -203,11 +205,27 @@ impl LinkTs {
       // The completion of such a tag releases the slot directly, because no
       // request is left to read an expiry record.
       TsState::Armed => *self.state_mut(idx, overflow) = TsState::Abandoned,
-      TsState::Abandoned | TsState::Free => {}
+      TsState::Abandoned | TsState::Update | TsState::Free => {}
     }
   }
 
-  /// Handles the completion of the deadline entry named by `tag`.
+  /// Marks the slot as backing an `IORING_OP_TIMEOUT_REMOVE` update entry.
+  ///
+  /// The update keeps its timespec alive until the kernel completes the removal
+  /// opcode, which releases the slot without counting as a linked timeout CQE.
+  pub(crate) fn mark_update(&mut self, tag: u64, gen_no: u64) {
+    let Some((idx, overflow)) = self.live_slot(tag, Some(gen_no)) else {
+      return;
+    };
+    match *self.state_mut(idx, overflow) {
+      TsState::Fired => self.release_at(idx, overflow),
+      TsState::Armed => *self.state_mut(idx, overflow) = TsState::Update,
+      TsState::Abandoned | TsState::Update | TsState::Free => {}
+    }
+  }
+
+  /// Handles the completion of the deadline entry named by `tag`, reporting
+  /// whether it completed a linked timeout (`IORING_OP_LINK_TIMEOUT`).
   ///
   /// The completion carries only the tag, so the generation is read from the
   /// slot: an armed deadline keeps its slot reserved until this report, which
@@ -218,20 +236,35 @@ impl LinkTs {
   /// was not cancelled by this deadline. A reservation whose request is already
   /// gone is released instead of recorded, so an abandoned deadline cannot hold
   /// its slot.
-  pub(crate) fn complete(&mut self, tag: u64, expired: bool) {
+  pub(crate) fn complete(&mut self, tag: u64, expired: bool) -> bool {
     let Some((idx, overflow)) = self.live_slot(tag, None) else {
-      return;
+      return false;
     };
     let state = *self.state_mut(idx, overflow);
     match state {
       // The request is already gone, so no expiry record is needed.
-      TsState::Abandoned => self.release_at(idx, overflow),
+      TsState::Abandoned => {
+        self.release_at(idx, overflow);
+        true
+      }
+      // A timeout update shares the tag space to keep its timespec pinned, but
+      // completes an `OP_TIMEOUT_REMOVE` entry rather than `OP_LINK_TIMEOUT`.
+      TsState::Update => {
+        self.release_at(idx, overflow);
+        false
+      }
       // An expiry record keeps the slot reserved for the request.
-      TsState::Armed if expired => *self.state_mut(idx, overflow) = TsState::Fired,
+      TsState::Armed if expired => {
+        *self.state_mut(idx, overflow) = TsState::Fired;
+        true
+      }
       // Any other result releases the slot at once, because the request was not
       // cancelled by this deadline.
-      TsState::Armed => self.release_at(idx, overflow),
-      TsState::Fired | TsState::Free => {}
+      TsState::Armed => {
+        self.release_at(idx, overflow);
+        true
+      }
+      TsState::Fired | TsState::Free => false,
     }
   }
 

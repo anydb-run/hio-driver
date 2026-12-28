@@ -82,6 +82,8 @@ struct CqeApplyCtx<'a> {
   close_orphan_li: &'a mut Vec<(SlotKey, RawFd)>,
   #[cfg(feature = "tcp")]
   pbuf_ring_li: &'a [Weak<PbufRing>],
+  #[cfg(feature = "tcp")]
+  send_zc_complete_cnt: &'a mut u64,
   waker_li: &'a mut Vec<Waker>,
   release_raw_li: &'a mut Vec<Box<dyn Any>>,
 }
@@ -94,6 +96,9 @@ fn apply_cqe(ctx: &mut CqeApplyCtx<'_>, cqe: Cqe) -> bool {
   let key = SlotKey::decode(cqe.user_data);
   let action = match ctx.slab.get_checked_mut(key) {
     Some(slot) => {
+      #[cfg(feature = "tcp")]
+      let is_send_zc = slot.kind() == OP_SEND_ZC
+        && !matches!(slot.state(), SlotState::Completed | SlotState::Free);
       #[cfg(any(feature = "net", feature = "fs", feature = "tcp", feature = "uds"))]
       if slot.state() == SlotState::Orphan {
         handle_orphan_cqe(
@@ -106,12 +111,17 @@ fn apply_cqe(ctx: &mut CqeApplyCtx<'_>, cqe: Cqe) -> bool {
           ctx.pbuf_ring_li,
         );
       }
-      if cqe.flag & IORING_CQE_F_NOTIF != 0 {
+      let action = if cqe.flag & IORING_CQE_F_NOTIF != 0 {
         slot.complete_notif()
       } else {
         let more = cqe.flag & IORING_CQE_F_MORE != 0;
         slot.complete(cqe.res, cqe.flag, more)
+      };
+      #[cfg(feature = "tcp")]
+      if is_send_zc {
+        *ctx.send_zc_complete_cnt += 1;
       }
+      action
     }
     None => return false,
   };
@@ -196,6 +206,13 @@ pub(super) fn reap(
     msg_wake_cnt,
     event_wake_cnt,
     #[cfg(any(feature = "tcp", feature = "uds"))]
+    accept_multi_complete_cnt,
+    #[cfg(feature = "tcp")]
+    send_zc_complete_cnt,
+    #[cfg(feature = "tcp")]
+    recv_multi_complete_cnt,
+    link_timeout_complete_cnt,
+    #[cfg(any(feature = "tcp", feature = "uds"))]
     accept_slab,
     #[cfg(any(feature = "tcp", feature = "uds"))]
     accept_multi_off,
@@ -228,6 +245,8 @@ pub(super) fn reap(
     close_orphan_li,
     #[cfg(feature = "tcp")]
     pbuf_ring_li,
+    #[cfg(feature = "tcp")]
+    send_zc_complete_cnt,
     waker_li,
     release_raw_li,
   };
@@ -262,6 +281,7 @@ pub(super) fn reap(
             },
             cqe,
           ) {
+            *accept_multi_complete_cnt += 1;
             done += 1;
           }
         }
@@ -277,7 +297,9 @@ pub(super) fn reap(
       // timeout instead of a bare cancellation, and the slot stays reserved
       // until that request consumes the record; every other result releases the
       // slot right away.
-      link_ts.complete(udata, deadline_expired(cqe.res));
+      if link_ts.complete(udata, deadline_expired(cqe.res)) {
+        *link_timeout_complete_cnt += 1;
+      }
     } else {
       // The ranges above the link range are adjacent: receive entries occupy
       // the lower half and every larger tag is a datagram entry.
@@ -295,6 +317,7 @@ pub(super) fn reap(
           cqe,
         )
       {
+        *recv_multi_complete_cnt += 1;
         done += 1;
       }
       #[cfg(all(feature = "udp", feature = "tcp"))]

@@ -98,6 +98,17 @@ pub(crate) struct DriverInner {
   pub(crate) msg_wake_cnt: u64,
   /// Event-descriptor wake polls this loop reaped.
   pub(crate) event_wake_cnt: u64,
+  /// Multishot accept completions this loop reaped.
+  #[cfg(any(feature = "tcp", feature = "uds"))]
+  pub(crate) accept_multi_complete_cnt: u64,
+  /// Zero-copy send completions (including notifications) this loop reaped.
+  #[cfg(feature = "tcp")]
+  pub(crate) send_zc_complete_cnt: u64,
+  /// Multishot receive completions this loop reaped.
+  #[cfg(feature = "tcp")]
+  pub(crate) recv_multi_complete_cnt: u64,
+  /// Linked deadline completions this loop reaped.
+  pub(crate) link_timeout_complete_cnt: u64,
   /// Sparse fixed-descriptor table shared by the sockets and files of this loop.
   #[cfg(any(feature = "net", feature = "fs"))]
   pub(crate) fixed_fd: FixedFdTable,

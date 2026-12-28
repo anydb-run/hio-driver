@@ -8,13 +8,8 @@
 //! the lifecycle: a full table falls back to the raw descriptor, and a close
 //! returns its index to the table so the next open can reuse it.
 
-#![expect(
-  clippy::disallowed_macros,
-  reason = "the test binary reports skipped platform cases on stderr"
-)]
 #[path = "support/drive.rs"]
 mod drive;
-pub mod support;
 
 use std::{fs, path::Path, time::Duration};
 
@@ -22,7 +17,6 @@ use drive::block_on;
 use hio_test_support::tmp_path;
 use hio_trait::{DriverCfg, FsDriver, OpenOpt, PathOwned};
 use hio_uring::UringDriver;
-use support::new_driver_with;
 
 /// Wall-clock bound of one asynchronous operation.
 const OP_TIMEOUT: Duration = Duration::from_secs(5);
@@ -54,48 +48,66 @@ fn round_trip(driver: &UringDriver, file: &hio_uring::UringFile, payload: &[u8])
 
 #[test]
 fn a_full_table_falls_back_and_a_close_reuses_the_slot() {
-  let Some(driver) = new_driver_with(&DriverCfg::new().with_fixed_fd_cap(1)) else {
-    return;
-  };
+  let (driver, _wake) = UringDriver::new(
+    &DriverCfg::new()
+      .with_fixed_fd_cap(1)
+      .with_inline_probe(false),
+  )
+  .expect("io_uring driver");
+  assert_eq!(driver.fixed_fd_cap(), 1);
+
   let first = tmp_path("a");
   let second = tmp_path("b");
   let third = tmp_path("c");
 
   let file_a = open_rw(&driver, &first);
-  // A kernel without fixed-file registration keeps the raw-descriptor path,
-  // which the rest of the case still exercises; its table stays empty.
-  let active_cnt = u32::from(driver.fixed_fd_active());
-  if active_cnt == 0 {
-    eprintln!("fixed-file registration unavailable; checking the fallback");
-  }
-  assert_eq!(
-    driver.fixed_fd_live_cnt(),
-    active_cnt,
-    "the first file takes a slot exactly when the table is registered"
+  assert!(
+    driver.fixed_fd_active(),
+    "fixed-file table must register on first file open on Linux io_uring"
   );
+  assert!(file_a.fixed_idx().is_some(), "first file must claim slot");
+  assert_eq!(driver.fixed_fd_live_cnt(), 1);
 
   // The table has one slot, so the second file keeps its raw descriptor while
   // every operation still succeeds.
   let file_b = open_rw(&driver, &second);
+  assert!(
+    file_b.fixed_idx().is_none(),
+    "full table must leave second file on raw descriptor"
+  );
   assert_eq!(
     driver.fixed_fd_live_cnt(),
-    active_cnt,
+    1,
     "a full table must not hand out a second slot"
   );
   round_trip(&driver, &file_a, b"first-payload");
+  let ops_after_a = driver.fixed_fd_op_cnt();
+  assert!(
+    ops_after_a >= 2,
+    "file_a write and read must use registered fixed fd (>= 2 SQEs)"
+  );
   round_trip(&driver, &file_b, b"second-payload");
+  assert_eq!(
+    driver.fixed_fd_op_cnt(),
+    ops_after_a,
+    "raw-fd fallback file_b must not increment fixed_fd_op_cnt"
+  );
 
   block_on(&driver, driver.file_close(file_a)).expect("close first");
   assert_eq!(driver.fixed_fd_live_cnt(), 0, "the close returns its slot");
 
   // The released index is handed to the next open instead of growing the table.
   let file_c = open_rw(&driver, &third);
-  assert_eq!(
-    driver.fixed_fd_live_cnt(),
-    active_cnt,
-    "the slot is reused exactly when the table is registered"
+  assert!(
+    file_c.fixed_idx().is_some(),
+    "third file must reuse released fixed slot"
   );
+  assert_eq!(driver.fixed_fd_live_cnt(), 1);
   round_trip(&driver, &file_c, b"third-payload");
+  assert!(
+    driver.fixed_fd_op_cnt() >= ops_after_a + 2 && driver.fixed_fd_op_cnt() >= 4,
+    "file_c write and read must reuse registered fixed fd (>= 4 total SQEs)"
+  );
 
   block_on(&driver, driver.file_close(file_b)).expect("close second");
   block_on(&driver, driver.file_close(file_c)).expect("close third");

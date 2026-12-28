@@ -22,8 +22,8 @@ use hio_linux_sys::watch::{LinuxDirWatch, drive_dir_watch, wait_proc_exit, wait_
 use hio_posix::err::retry_eintr;
 use hio_slab::{GEN_MAX, GenSlab, ReadyKey};
 use hio_trait::{
-  DirEvent, IoError, IoResult, PathView, ProcExitStatus, RawPollKind, RawPollReady, WatchDriver,
-  WatchFilter,
+  DirEvent, ErrorKind, IoError, IoResult, PathView, ProcExitStatus, RawPollKind, RawPollReady,
+  WatchDriver, WatchFilter,
 };
 use libc::{EEXIST, EPOLLIN, EPOLLONESHOT, F_DUPFD_CLOEXEC, fcntl};
 
@@ -81,18 +81,15 @@ impl WatchState {
     }
   }
 
-  /// Reserves one free tagged token.
+  /// Reserves one free tagged token, failing cleanly before colliding with the wake user value.
   ///
-  /// The guard keeps the highest slot index below `u32::MAX`, so a token can
-  /// never reach the `u64::MAX` the wake event uses even at the generation
-  /// ceiling. Reaching the limit needs four billion live-or-recycled slots, so
-  /// the panic is unreachable in practice.
-  fn alloc(&mut self) -> u64 {
-    assert!(
-      self.slab.slot_cnt() < u32::MAX as usize,
-      "watch slot index would collide with the wake user value"
-    );
-    WATCH_TAG_BIT | self.slab.insert(WatchSlot::new()).encode()
+  /// The check keeps the highest slot index below `u32::MAX`, so a token can
+  /// never reach the `u64::MAX` sentinel even at the generation ceiling.
+  fn alloc(&mut self) -> IoResult<u64> {
+    if self.slab.slot_cnt() >= u32::MAX as usize {
+      return Err(IoError::new(ErrorKind::OutOfMemory));
+    }
+    Ok(WATCH_TAG_BIT | self.slab.insert(WatchSlot::new()).encode())
   }
 
   /// Unpacks the slot key a tagged token names.
@@ -174,7 +171,7 @@ async fn poll_fd_once(driver: &EpollDriver, fd: Rc<OwnedFd>, interest: u32) -> I
   let (token, register_res) = loop {
     let (token, register_res) = {
       let mut inner = driver.inner().borrow_mut();
-      let token = inner.watch.alloc();
+      let token = inner.watch.alloc()?;
       let register_res = inner.register_fd(raw, token, interest | EPOLLONESHOT as u32);
       (token, register_res)
     };
