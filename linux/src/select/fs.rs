@@ -23,6 +23,7 @@ use hio_trait::{
 use hio_trait::{TXT_FOREIGN_HANDLE, foreign_handle};
 #[cfg(feature = "uring")]
 use hio_uring::UringFile;
+use libc::off_t;
 
 use super::LinuxDriver;
 #[cfg(feature = "poll")]
@@ -283,7 +284,7 @@ impl LinuxDriver {
       }
     }
     if kind == libc::S_IFREG {
-      let max_off = libc::off_t::MAX as u64;
+      let max_off = off_t::MAX as u64;
       if offset.checked_add(len).is_none_or(|end| end > max_off) {
         return Err(IoError::new(ErrorKind::InvalidInput));
       }
@@ -293,8 +294,8 @@ impl LinuxDriver {
           libc::fallocate(
             fd,
             libc::FALLOC_FL_PUNCH_HOLE | libc::FALLOC_FL_KEEP_SIZE,
-            offset as libc::off_t,
-            len as libc::off_t,
+            offset as off_t,
+            len as off_t,
           )
         };
         if rc == 0 {
